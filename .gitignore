@@ -1,0 +1,49 @@
+# Modele 3D uzytkownika - lokalne, nie wersjonujemy (moga byc duze / prywatne)
+modele/
+
+# Archiwa robocze / kopie zapasowe poprzednich wersji
+*.zip
+
+# Logi i pliki wygenerowane w czasie dzialania aplikacji
+error.log
+*.log
+
+# Domyslny projekt zapisywany przez aplikacje (dane uzytkownika, nie kod)
+projekt_perforacji.json
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+.venv/
+venv/
+env/
+ENV/
+
+# --- Narzedzia / IDE ---
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# --- System operacyjny ---
+Thumbs.db
+desktop.ini
+.DS_Store
