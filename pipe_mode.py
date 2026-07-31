@@ -1,45 +1,40 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Universal Pattern Generator - Pipe Mode (legacy single-file entry point)
+pipe_mode.py - Tryb Rury (Pipe Perforation) dla Universal Pattern Generator
 ============================================
-WERSJA: DWA STEMPLE (osobna pozycja, wspolny szyk, osobny union/diff)
-+ RENDEROWANIE RURY (krawedzie on/off, przezroczystosc)
-+ POZYCJONOWANIE MYSZKA LUB PARAMETRAMI (mm / stopnie)
-+ ZAPIS/WCZYTANIE PROJEKTU DO PLIKU JSON
-+ Wczytywanie z JSON TYLKO pozycji stempla (nowa funkcja)
-+ ZAKLADKI DLA STEMPLI + ROZWIJANE SEKCJE (AKORDEON)
-+ PASEK KROKÓW (STATUS BAR) - PRZENIESIONY DO OKNA 3D
-+ REORGANIZACJA UKŁADU I NUMERACJA FAZ
-+ DARK MODE + STONOWANA PALETA
-+ NOWA SESJA (reset do default)
-+ HALO XY + OSIE XYZ + SZYBKA ROTACJA 45/90
-+ LIVE SYNC spinboxow podczas przeciagania widgetem
-+ OPTYMALIZACJA BOOLEAN: Przywrocony silnik MANIFOLD (poprawia błędy na łaczeniach segmentów)
+Zawiera:
+- silnik specyficzny dla rury: generate_hole_positions, hole_transform,
+  compute_all_transforms, build_pipe (reszta silnika jest w shared_core.py),
+- PipeModeTab: caly panel lewej strony Tab 1 + logika (dawny MainWindow),
+  jako QWidget osadzany jako zakladka w oknie glownym (main.py). Otrzymuje
+  wspolny plotter (widok 3D) i funkcje logujaca z zewnatrz - nie tworzy ich
+  sam, bo sa dzielone z Tab 2 (Surface / Lamp Perforation).
 
-UWAGA (Faza 1 rozbudowy - zobacz PLAN_ROZBUDOWY.md):
-Kod wspolny/mesh-agnostyczny (paleta, CollapsibleSection, ComputeWorker, StampSlot,
-silnik boolean) zostal wydzielony do shared_core.py i jest tu importowany.
-Docelowo (Faza 2) ten plik zostanie zastapiony przez main.py + pipe_mode.py.
+Wydzielone z pipe_perforation_app.py w ramach Fazy 2 planu rozbudowy
+(zobacz PLAN_ROZBUDOWY.md).
+
+WERSJA (dziedziczona z pipe_perforation_app.py): DWA STEMPLE (osobna pozycja,
+wspolny szyk, osobny union/diff), renderowanie rury (krawedzie on/off,
+przezroczystosc), pozycjonowanie myszka lub parametrami (mm/stopnie),
+zapis/wczytanie projektu do JSON, zakladki dla stempli + rozwijane sekcje,
+pasek krokow (status bar) w oknie 3D, dark mode, nowa sesja (reset), halo XY +
+osie XYZ + szybka rotacja 45/90, live sync spinboxow, silnik boolean manifold.
 """
-import sys
 import os
-os.environ["QT_API"] = "pyside6"  # Wymuszenie użycia PySide6 dla pyvistaqt
 import math
 import json
 import threading
 import trimesh
 import pyvista as pv
 import numpy as np
-from pyvistaqt import QtInteractor
 from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
-    QGroupBox, QLabel, QPushButton, QFileDialog, QDoubleSpinBox,
-    QSpinBox, QTextEdit, QSplitter, QMessageBox, QProgressBar, QScrollArea,
-    QCheckBox, QTabWidget, QFrame, QToolButton, QSizePolicy
+    QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
+    QLabel, QPushButton, QFileDialog,
+    QMessageBox, QProgressBar, QScrollArea,
+    QCheckBox, QTabWidget, QSizePolicy
 )
-from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtCore import Qt
 
 from shared_core import (
     BOOL_SECTIONS, PREVIEW_SECTIONS, MAX_WORKERS, SEGMENT_OVERLAP,
@@ -47,17 +42,15 @@ from shared_core import (
     DARK_BG, DARK_PANEL, DARK_CARD, DARK_BORDER, DARK_TEXT, DARK_TEXT_DIM,
     DARK_ACCENT_RED, DARK_ACCENT_GREEN, DARK_ACCENT_BLUE, DARK_ACCENT_PURPLE,
     DARK_ACCENT_ORANGE, DARK_ACCENT_CYAN, DARK_ACCENT_YELLOW,
-    DARK_INPUT_BG, DARK_LOG_BG, DARK_LOG_TEXT,
+    DARK_INPUT_BG,
     CustomDoubleSpinBox, CustomSpinBox, CollapsibleSection, ComputeWorker, StampSlot,
     repair_mesh_for_boolean, get_stamp_extents,
     segment_pipe, assign_stamps_to_segments, process_segment, process_segments_parallel,
     combine_segments, perforate_pipe_with_stamp,
 )
 
-sys.setswitchinterval(0.001)
-
 # ----------------------------------------------------------------------
-# FUNKCJE SILNIKA (specyficzne dla Pipe Mode - zostaja tu do Fazy 2)
+# FUNKCJE SILNIKA (specyficzne dla Pipe Mode)
 # ----------------------------------------------------------------------
 def generate_hole_positions(radius, pipe_len, pitch, rows, count, z_start, angle_start_deg,
                             top_margin=0.0, row_angle_offset_deg=None, row_z_offset=0.0):
@@ -145,11 +138,16 @@ def build_pipe(od, wall, length, sections=PREVIEW_SECTIONS):
 # ----------------------------------------------------------------------
 # GLOWNE OKNO
 # ----------------------------------------------------------------------
-class MainWindow(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle("Universal Pattern Generator - Pipe Mode (Dark Mode)")
-        self.setMinimumSize(1400, 950)
+class PipeModeTab(QWidget):
+    """
+    Panel Tab 1 - Pipe Perforation. Otrzymuje wspolny plotter (widok 3D, dzielony
+    z Tab 2) oraz funkcje logujaca z okna glownego (main.py) - sam nie tworzy ani
+    plottera, ani konsoli logu, tylko lewy panel sterowania i cala logike Pipe Mode.
+    """
+    def __init__(self, plotter, log_fn, parent=None):
+        super().__init__(parent)
+        self.plotter = plotter
+        self.log_fn = log_fn
         self.pipe_mesh = None
         self.result_mesh = None
         self.stamp1 = StampSlot("s1", "Stempel 1", DARK_ACCENT_RED)
@@ -164,11 +162,8 @@ class MainWindow(QMainWindow):
         self.setup_ui()
 
     def setup_ui(self):
-        central = QWidget()
-        self.setCentralWidget(central)
-        layout = QHBoxLayout(central)
-        layout.setContentsMargins(4, 4, 4, 4)
-        splitter = QSplitter(Qt.Horizontal)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -431,37 +426,7 @@ class MainWindow(QMainWindow):
         for sec in self.sections:
             sec.toggled_signal.connect(self._on_section_toggled)
         scroll.setWidget(left_panel)
-        splitter.addWidget(scroll)
-
-        right_container = QWidget()
-        right_container.setStyleSheet(f"background-color: {DARK_BG};")
-        right_layout = QVBoxLayout(right_container)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(0)
-        self.plotter = QtInteractor()
-        self.plotter.set_background("white")
-        right_layout.addWidget(self.plotter, 1)
-        self.log_txt = QTextEdit()
-        self.log_txt.setReadOnly(True)
-        self.log_txt.setStyleSheet(f"""
-            QTextEdit {{
-                background-color: {DARK_LOG_BG};
-                color: {DARK_LOG_TEXT};
-                border: 1px solid {DARK_BORDER};
-                border-top: 1px solid {DARK_BORDER};
-                font-family: monospace;
-                font-size: 10px;
-                padding: 4px;
-                max-height: 100px;
-                min-height: 60px;
-            }}
-        """)
-        self.log_txt.setMaximumHeight(100)
-        self.log_txt.setMinimumHeight(60)
-        right_layout.addWidget(self.log_txt)
-        splitter.addWidget(right_container)
-        splitter.setSizes([420, 980])
-        layout.addWidget(splitter)
+        layout.addWidget(scroll)
         self.open_section(self.sec_pipe)
         self.update_status()
 
@@ -874,9 +839,7 @@ class MainWindow(QMainWindow):
         return s
 
     def log(self, t):
-        self.log_txt.append(t)
-        scrollbar = self.log_txt.verticalScrollBar()
-        scrollbar.setValue(scrollbar.maximum())
+        self.log_fn(t)
 
     def _set_busy(self, busy, message=None):
         self._is_busy = busy
@@ -1765,9 +1728,3 @@ class MainWindow(QMainWindow):
     def _on_worker_error(self, msg):
         self.log(f"[BLAD] {msg}")
         QMessageBox.critical(self, "Blad", msg)
-
-if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    w = MainWindow()
-    w.show()
-    sys.exit(app.exec())

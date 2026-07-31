@@ -8,10 +8,12 @@
 
 ## Status
 
+Repozytorium GitHub: https://github.com/MPCoreanalytics/universal-pattern-generator
+
 | Faza | Opis | Status |
 |---|---|---|
 | 1 | Wydzielenie `shared_core.py` (silnik boolean + wspólne UI) | ✅ Zrobione |
-| 2 | `pipe_mode.py` + `main.py`, jedna zakładka (Tab 1) | ⬜ Do zrobienia |
+| 2 | `pipe_mode.py` + `main.py`, jedna zakładka (Tab 1) | ✅ Zrobione |
 | 3 | Szkielet `universal_pattern_generator.py` (panel Tab 2, bez logiki) | ⬜ Do zrobienia |
 | 4 | Silnik: rzut na powierzchnię + normalne + orientacja (test na walcu) | ⬜ Do zrobienia |
 | 5 | Test na asymetrycznej bryle (wazon/lampa), dostrojenie wydajności | ⬜ Do zrobienia |
@@ -196,3 +198,28 @@ Dodatkowo w Fazie 1: zmiana tytułu okna na "Universal Pattern Generator"
 **Test akceptacyjny Fazy 1**: aplikacja uruchamia się (`python pipe_perforation_app.py`),
 generowanie rury, wczytywanie stempli, pozycjonowanie myszką, podgląd szyku
 spiralnego, operacja boolean i eksport działają tak samo jak przed refaktorem.
+
+## Faza 2 — szczegóły wykonania
+
+Zakres: rozbicie `pipe_perforation_app.py` na `pipe_mode.py` (logika i panel Tab 1)
++ `main.py` (okno główne, wspólny plotter/log, punkt wejścia).
+
+- **`pipe_mode.py`**: zawiera `generate_hole_positions`, `hole_transform`,
+  `compute_all_transforms`, `build_pipe` (silnik specyficzny dla rury) oraz klasę
+  `PipeModeTab(QWidget)` (dawny `MainWindow(QMainWindow)`). `PipeModeTab` nie
+  tworzy już własnego okna ani `plotter`/`log_txt` — przyjmuje je z zewnątrz
+  (`__init__(self, plotter, log_fn, parent=None)`), a `self.log()` deleguje do
+  `log_fn`. `setup_ui()` buduje tylko scroll area z lewym panelem (5 sekcji),
+  bez splittera/prawej kolumny.
+- **`main.py`**: nowy, cienki `MainWindow(QMainWindow)` — tworzy `QSplitter`,
+  wspólny `self.plotter = QtInteractor()` i `self.log_txt`, lewa strona to
+  `QTabWidget` (`self.mode_tabs`) z Tab 1 = `PipeModeTab(self.plotter, self.log)`
+  i Tab 2 = pusty placeholder ("wkrótce"). Zawiera `if __name__ == "__main__":`
+  i ustawienie `QT_API`/`sys.setswitchinterval` (przeniesione tu z dawnego pliku
+  wejściowego).
+- `pipe_perforation_app.py` usunięty (zastąpiony przez `main.py` — historia w
+  git). `START.bat` zaktualizowany na `python main.py`.
+
+**Test akceptacyjny Fazy 2**: `python main.py` uruchamia się bez błędów, Tab 1
+działa identycznie jak dawny pojedynczy plik (generowanie rury, stemple, szyk
+spiralny, boolean, eksport, zapis/wczytanie projektu).

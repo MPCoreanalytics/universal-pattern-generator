@@ -87,7 +87,7 @@ echo Uruchamiam aplikacje...
 echo ============================================================
 echo.
 
-python pipe_perforation_app.py 2>error.log
+python main.py 2>error.log
 
 if errorlevel 1 (
     echo.
