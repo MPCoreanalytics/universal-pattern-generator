@@ -7,28 +7,39 @@ Program posiada zintegrowane środowisko 3D oparte na PyVista, które umożliwia
 
 ## 🎯 Możliwości
 
-* **Zintegrowany widok 3D:** Czytelny panel sterowania po lewej stronie ekranu i płynny obszar renderowania 3D po prawej.
-* **Aktywny Przewodnik:** Aplikacja posiada intuicyjny, górny pasek przeprowadzający użytkownika krok po kroku przez wszystkie etapy budowy.
-* **Wybieranie punktu myszką:** Opcja "Aktywuj ręcznie" pozwala operować stemplami w przestrzeni, wspomagana szybkim przyciskiem zapisu "💾 Zapisz pozycje".
-* **Podgląd "duchów" (Ghosts):** Półprzezroczyste modele stempli odświeżają się dynamicznie w czasie rzeczywistym.
-* **Operacje Boolean:** Oparte na silniku Blender (uruchamianym w tle, headless).
-* **Obsługa wielu formatów:** STL, OBJ, PLY oraz STEP (przy zainstalowanym pakiecie `cadquery`).
+* **Zintegrowany widok 3D:** Czytelny panel sterowania po lewej stronie ekranu i płynny obszar renderowania 3D po prawej, wspólny dla obu zakładek.
+* **Tab 1 – Pipe Mode (Perforacja Rury):** parametryczna rura (średnica, grubość ścianki, długość), stemple rozmieszczone wzdłuż spirali (szyk spiralny: skok, liczba rzędów, liczba stempli na rząd, przesunięcie kątowe), operacja Boolean i eksport wyniku, zapis/odczyt projektu.
+* **Tab 2 – Surface Mode (Perforacja Dowolnej Bryły):** wczytanie dowolnej bryły (STL/OBJ/PLY/STEP) i stempla, wygenerowanie tego samego typu szyku spiralnego co w Tab 1 i rzutowanie go na rzeczywistą powierzchnię bryły. Domyślna metoda rzutowania to **promień z osi obiektu na zewnątrz** (jak nawijanie taśmy na rdzeń o zmiennej średnicy / działko laserowe obracające się wokół osi) — dla każdego punktu idealnej spirali wyznaczany jest promień od głównej osi w tym samym kącie/wysokości, a pierwsze trafienie w siatkę daje realny punkt + normalną w tym miejscu. Dzięki temu wzór poprawnie podąża za lokalną średnicą bryły (np. szyjka vs. brzuch butelki), zamiast "przeskakiwać" do najbliższego punktu w przestrzeni 3D. Gdy promień nie trafi w siatkę, używany jest fallback najbliższego punktu (`mesh.nearest.on_surface`).
+* **Auto-wyrównanie osi bryły (Tab 2, przycisk "🔧 Znajdź oś"):** automatycznie ustawia najdłuższy wymiar bryły jako oś Z i przesuwa geometryczny środek obiektu do (0,0,0). Wykorzystuje prawdziwy **oriented bounding box** (`trimesh.bounds.oriented_bounds`, minimalna objętość), więc działa poprawnie nawet gdy model jest wyeksportowany "pod skosem" (typowe dla surowych skanów) — samo patrzenie na oś-równoległy bounding box tego by nie naprawiło.
+* **Wygładzanie wzoru dla siatek ze skanu (Tab 2):** dla dużych/zaszumionych siatek ze skanera 3D (dziury, szum, drobne piki) generowanie wzoru używa dedykowanej, uproszczonej (do ~150k trójkątów), naprawionej (`repair_mesh_for_boolean`) i wygładzonej filtrem Taubina kopii siatki wyłącznie do rzutowania promieni — bez kurczenia kształtu. Dodatkowo ścieżka szyku jest uśredniana (moving average) i "przyklejana" z powrotem do powierzchni, dając gładką linię ("jak taśma naklejona na wazon") zamiast poszarpanej ścieżki kopiującej każdy defekt skanu.
+* **Wydajność dla dużych siatek (Tab 2):** wczytywanie, podgląd i generowanie wzoru są zoptymalizowane pod siatki rzędu milionów trójkątów (typowe dla skanów 3D) — kosztowna naprawa/dekompozycja nie blokuje już wczytywania, a rzutowanie promieni zawsze działa na cache'owanej, ograniczonej co do rozmiaru kopii siatki zamiast na pełnej, surowej siatce (co wcześniej potrafiło zawiesić program na "Nie odpowiada").
+* **Uśrednianie normalnej (Tab 2):** regulowany promień uśredniania kierunku stempla na podstawie sąsiednich trójkątów siatki – łagodzi orientację stempla na nierównych/pofałdowanych powierzchniach.
+* **Zasięg wzorca (Tab 2):** sterowanie zakresem rozmieszczenia wzdłuż wybranej osi (dolna/górna granica lub wysokość), liczone zawsze od faktycznej podstawy bryły wzdłuż tej osi (niezależnie, czy zero układu współrzędnych to podstawa, czy środek obiektu po auto-wyrównaniu). Pole "Wysokość wzorca" domyślnie ustawia się na rzeczywisty wymiar wczytanej bryły wzdłuż wybranej osi (aktualizowane automatycznie po wczytaniu bryły, auto-wyrównaniu osi lub zmianie osi głównej) — można je ręcznie zmienić, jeśli wzorzec ma pokrywać tylko fragment bryły.
+* **Auto-centrowanie bryły (Tab 2):** opcjonalne wyśrodkowanie wczytanej bryły i wypoziomowanie jej podstawy do Z=0 dla przewidywalnego pozycjonowania.
+* **Podgląd "duchów" (Ghosts):** półprzezroczyste kopie stempli w miejscach docelowych, odświeżane dynamicznie po zmianie parametrów.
+* **Wireframe on/off:** jeden przełącznik "Pokaż krawędzie siatki" steruje siatką krawędzi spójnie dla bryły źródłowej, podglądu stempli oraz wyniku operacji Boolean (w obu zakładkach).
+* **Operacje Boolean:** oparte na `trimesh.boolean.difference(engine='manifold')` (pakiet `manifold3d`), z odpornością na błędy pojedynczych stempli (nieudany stempel jest pomijany, a wynik z poprzednich stempli nie jest tracony).
+* **Obsługa wielu formatów:** STL, OBJ, PLY natywnie przez `trimesh`; STEP przy zainstalowanym opcjonalnym pakiecie `cadquery`.
+* **Skalowanie stempla (Tab 2):** opcjonalne skalowanie stempla w zależności od promienia punktu względem osi.
 
 ---
 
 ## 📦 Wymagania systemowe
 
 - **Python:** wersja 3.8 lub nowsza
-- **Blender:** zainstalowany osobno (silnik operacji Boolean) – pobierz z https://www.blender.org/download/. Wystarczy domyślna lokalizacja instalacji (`C:\Program Files\Blender Foundation\Blender`) lub dodanie folderu z `blender.exe` do zmiennej PATH.
-- **Biblioteki automatycznie instalowane przez skrypt:**
+- **Biblioteki automatycznie instalowane przez `START.bat`:**
   - `PySide6` – interfejs użytkownika (GUI)
   - `pyvista`, `pyvistaqt`, `vtk` – silnik 3D, interakcja z widokiem
-  - `trimesh` – geometria i analiza
+  - `trimesh` – geometria, analiza i operacje Boolean
+  - `rtree`, `scipy` – wymagane przez `trimesh` do rzutowania punktów na powierzchnię bryły (Tab 2 Surface Mode); bez tych pakietów rzut na powierzchnię cicho zwraca brak punktów
+  - `manifold3d` – silnik operacji Boolean używany przez `trimesh` (`engine='manifold'`) w obu trybach (Pipe i Surface); bez niego operacje boolean cicho pomijają każdy stempel
   - `numpy` – obliczenia macierzowe i wektory
+  - `cadquery` (opcjonalnie) – umożliwia wczytywanie plików STEP/STP; bez niego obsługa STEP jest ograniczona
+  - `fast_simplification` (opcjonalnie) – znacznie przyspiesza uproszczenie (dekompozycję) dużych siatek ze skanu w Tab 2; bez niego używany jest wolniejszy fallback oparty o PyVista (`decimate_pro`), nadal poprawny, tylko wolniejszy przy siatkach rzędu milionów trójkątów
 
 ---
 
 ## 🚀 Instalacja i uruchomienie
 
-1. Umieść pliki `pipe_perforation_app.py` oraz `START.bat` w jednym folderze.
-2. Uruchom `START.bat` podwójnym kliknięciem. Skrypt automatycznie upewni się, że masz wszystkie wymagane środowiska (pobieranie PyVista i VTK może zająć dłuższą chwilę przy pierwszym rozruchu). Blendera skrypt tylko sprawdzi – nie zainstaluje go automatycznie.
+1. Umieść pliki projektu (`main.py`, `pipe_mode.py`, `universal_pattern_generator.py`, `shared_core.py`, `START.bat`) w jednym folderze.
+2. Uruchom `START.bat` podwójnym kliknięciem. Skrypt automatycznie sprawdzi i doinstaluje wszystkie wymagane biblioteki (pobieranie PyVista i VTK może zająć dłuższą chwilę przy pierwszym rozruchu).

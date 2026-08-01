@@ -1,0 +1,82 @@
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import numpy as np
+import trimesh
+
+from universal_pattern_generator import (
+    compute_scale_for_radius,
+    resolve_pattern_span,
+    estimate_local_surface_normals,
+    prepare_mesh_for_surface_work,
+    align_mesh_to_longest_extent,
+)
+
+
+def test_scale_mapping_clamps_and_interpolates():
+    assert compute_scale_for_radius(0.0, 0.0, 100.0, 0.5, 1.5) == 0.5
+    assert compute_scale_for_radius(50.0, 0.0, 100.0, 0.5, 1.5) == 1.0
+    assert compute_scale_for_radius(100.0, 0.0, 100.0, 0.5, 1.5) == 1.5
+    assert compute_scale_for_radius(25.0, 0.0, 100.0, 0.5, 1.5) == 0.75
+
+
+def test_resolve_pattern_span_uses_explicit_bounds():
+    start, end, height = resolve_pattern_span(-20.0, 40.0, 100.0)
+    assert start == -20.0
+    assert end == 40.0
+    assert height == 60.0
+
+
+def test_resolve_pattern_span_defaults_to_full_extent_when_zeroed():
+    start, end, height = resolve_pattern_span(0.0, 0.0, 120.0)
+    assert start == 0.0
+    assert end == 120.0
+    assert height == 120.0
+
+
+def test_estimate_local_surface_normals_returns_face_normal_for_flat_surface():
+    mesh = trimesh.creation.box()
+    point = np.array([0.0, 0.0, 0.5], dtype=float)
+    normals = estimate_local_surface_normals(mesh, [point], 0.0)
+    assert normals.shape == (1, 3)
+    assert np.allclose(normals[0], np.array([0.0, 0.0, 1.0]), atol=1e-6)
+
+
+def test_estimate_local_surface_normals_uses_wider_neighborhood_without_breaking_unit_length():
+    mesh = trimesh.creation.box()
+    point = np.array([0.0, 0.0, 0.5], dtype=float)
+    normals = estimate_local_surface_normals(mesh, [point], 2.0)
+    assert normals.shape == (1, 3)
+    assert np.isclose(np.linalg.norm(normals[0]), 1.0, atol=1e-6)
+
+
+def test_prepare_mesh_for_surface_work_moves_mesh_to_origin_and_zero_base():
+    mesh = trimesh.creation.box(extents=[10.0, 6.0, 4.0])
+    prepared = prepare_mesh_for_surface_work(mesh)
+    bounds = prepared.bounds
+    assert abs((bounds[0][0] + bounds[1][0]) / 2.0) < 1e-9
+    assert abs((bounds[0][1] + bounds[1][1]) / 2.0) < 1e-9
+    assert abs(bounds[0][2]) < 1e-9
+
+
+def test_align_mesh_to_longest_extent_handles_already_axis_aligned_box():
+    mesh = trimesh.creation.box(extents=[3.0, 3.0, 10.0])
+    aligned = align_mesh_to_longest_extent(mesh)
+    extents = aligned.bounds[1] - aligned.bounds[0]
+    assert int(np.argmax(extents)) == 2
+    assert np.isclose(extents[2], 10.0, atol=1e-6)
+
+
+def test_align_mesh_to_longest_extent_handles_diagonally_rotated_mesh():
+    # A raw scan is often not aligned to any world axis. The oriented
+    # (minimum-volume) bounding box must be used first, otherwise the fix
+    # only relabels the existing X/Y/Z axes without ever correcting the
+    # rotation, and the longest dimension stays diagonal instead of Z.
+    mesh = trimesh.creation.box(extents=[10.0, 3.0, 3.0])
+    rotation = trimesh.transformations.euler_matrix(0.4, 0.9, 1.3)
+    mesh.apply_transform(rotation)
+    aligned = align_mesh_to_longest_extent(mesh)
+    extents = aligned.bounds[1] - aligned.bounds[0]
+    assert int(np.argmax(extents)) == 2
+    assert np.isclose(extents[2], 10.0, atol=1e-3)

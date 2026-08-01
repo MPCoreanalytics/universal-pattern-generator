@@ -24,6 +24,7 @@ from pyvistaqt import QtInteractor
 
 from shared_core import DARK_BG, DARK_BORDER, DARK_LOG_BG, DARK_LOG_TEXT, DARK_TEXT_DIM
 from pipe_mode import PipeModeTab
+from universal_pattern_generator import SurfaceModeTab
 
 sys.setswitchinterval(0.001)
 
@@ -52,13 +53,9 @@ class MainWindow(QMainWindow):
         self.pipe_mode_tab = PipeModeTab(plotter=self.plotter, log_fn=self.log)
         self.mode_tabs.addTab(self.pipe_mode_tab, "1. Pipe Perforation")
 
-        placeholder = QWidget()
-        placeholder_layout = QVBoxLayout(placeholder)
-        placeholder_label = QLabel("Surface / Lamp Perforation - wkrotce")
-        placeholder_label.setStyleSheet(f"color: {DARK_TEXT_DIM}; padding: 20px;")
-        placeholder_layout.addWidget(placeholder_label)
-        placeholder_layout.addStretch(1)
-        self.mode_tabs.addTab(placeholder, "2. Surface / Lamp Perforation")
+        self.surface_mode_tab = SurfaceModeTab(plotter=self.plotter, log_fn=self.log)
+        self.mode_tabs.addTab(self.surface_mode_tab, "2. Surface / Lamp Perforation")
+        self.mode_tabs.currentChanged.connect(self._on_mode_tab_changed)
 
         splitter.addWidget(self.mode_tabs)
 
@@ -90,6 +87,31 @@ class MainWindow(QMainWindow):
         splitter.addWidget(right_container)
         splitter.setSizes([420, 980])
         layout.addWidget(splitter)
+        self._on_mode_tab_changed(self.mode_tabs.currentIndex())
+
+    def _clear_shared_status_overlays(self):
+        for actor_name in ("status_overlay", "surface_status_overlay"):
+            try:
+                self.plotter.remove_actor(actor_name, render=False)
+            except Exception:
+                pass
+
+    def _on_mode_tab_changed(self, index):
+        self._clear_shared_status_overlays()
+        if index == 0:
+            try:
+                self.pipe_mode_tab.update_plotter(reset_cam=False)
+            except Exception:
+                self.pipe_mode_tab.update_status()
+        elif index == 1:
+            try:
+                self.surface_mode_tab._refresh_mesh_preview()
+            except Exception:
+                self.surface_mode_tab.update_status()
+        try:
+            self.plotter.render()
+        except Exception:
+            pass
 
     def log(self, t):
         self.log_txt.append(t)

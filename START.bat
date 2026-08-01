@@ -40,7 +40,7 @@ echo [OK] pip jest dostepny.
 :: 3. Instalacja bibliotek (PELNY LOG I PASKI POSTEPU)
 echo.
 echo Sprawdzam i instaluje wymagane biblioteki...
-for %%L in (PySide6 trimesh numpy pyvista pyvistaqt vtk) do (
+for %%L in (PySide6 trimesh numpy pyvista pyvistaqt vtk rtree scipy manifold3d) do (
     python -c "import %%L" >nul 2>&1
     if errorlevel 1 (
         echo.
@@ -78,6 +78,25 @@ if errorlevel 1 (
     )
 ) else (
     echo     [OK] cadquery juz jest
+)
+
+:: Opcjonalnie: fast_simplification (przyspiesza uproszczenie duzych siatek ze skanu w Tab 2)
+echo.
+echo Sprawdzam biblioteke opcjonalna: fast_simplification (szybsze upraszczanie duzych siatek)...
+python -c "import fast_simplification" >nul 2>&1
+if errorlevel 1 (
+    echo.
+    echo ==========================================
+    echo     [OPCJA] Instaluje fast_simplification...
+    echo ==========================================
+    python -m pip install fast_simplification --upgrade
+    if errorlevel 1 (
+        echo     [INFO] fast_simplification nie jest wymagany - uzyty zostanie wolniejszy fallback PyVista.
+    ) else (
+        echo     [OK] fast_simplification zainstalowany
+    )
+) else (
+    echo     [OK] fast_simplification juz jest
 )
 
 :: 4. Uruchomienie aplikacji

@@ -14,11 +14,13 @@ Repozytorium GitHub: https://github.com/MPCoreanalytics/universal-pattern-genera
 |---|---|---|
 | 1 | Wydzielenie `shared_core.py` (silnik boolean + wspólne UI) | ✅ Zrobione |
 | 2 | `pipe_mode.py` + `main.py`, jedna zakładka (Tab 1) | ✅ Zrobione |
-| 3 | Szkielet `universal_pattern_generator.py` (panel Tab 2, bez logiki) | ⬜ Do zrobienia |
-| 4 | Silnik: rzut na powierzchnię + normalne + orientacja (test na walcu) | ⬜ Do zrobienia |
-| 5 | Test na asymetrycznej bryle (wazon/lampa), dostrojenie wydajności | ⬜ Do zrobienia |
-| 6 | Skalowanie, ostrzeżenie o minimalnym odstępie, JSON projektu + tryb | ⬜ Do zrobienia |
-| 7 | Eksport STL/OBJ, testy końcowe obu trybów razem | ⬜ Do zrobienia |
+| 3 | Szkielet `universal_pattern_generator.py` (panel Tab 2, bez logiki) | ✅ Zrobione |
+| 4 | Silnik: rzut na powierzchnię + normalne + orientacja (test na walcu) | ✅ Zrobione |
+| 5 | Test na asymetrycznej bryle (wazon/lampa), dostrojenie wydajności | ✅ Zrobione (interaktywnie na prawdziwym skanie 3D butelki wina, ~9.9 mln trójkątów, poza automatycznymi testami jednostkowymi) |
+| 6 | Skalowanie, ostrzeżenie o minimalnym odstępie, JSON projektu + tryb | ✅ Zrobione |
+| 7 | Eksport STL/OBJ, testy końcowe obu trybw razem | ✅ Zrobione |
+| 8 | Zasięg wzorca (dół/góra/wysokość), uśrednianie normalnej w promieniu, auto-centrowanie bryły, audyt błędów (3 brakujące zależności + 2 błędy API trimesh naprawione), spójny przełącznik wireframe, reorganizacja sekcji Tab 2 do 6 kroków (1:1 ze stylem Tab 1) | ✅ Zrobione |
+| 9 | Obsługa surowych/dużych siatek ze skanu 3D w Tab 2: auto-wyrównanie osi przez prawdziwy oriented bounding box (działa nawet dla modeli "pod skosem"), rzutowanie promieniowe z osi obiektu zamiast samego `nearest.on_surface` (poprawnie podąża za lokalną średnicą, np. szyjka vs. brzuch butelki), zasięg wzorca liczony od faktycznej podstawy bryły (nie od globalnego zera), dedykowana cache'owana + naprawiona + wygładzona (Taubin) siatka do rzutowania promieni (unika zawieszenia UI na siatkach rzędu milionów trójkątów), uśrednianie ścieżki szyku (moving average + re-snap do powierzchni), poprawka zawieszenia przy wczytywaniu/pozycjonowaniu stempla (używał pełnej surowej siatki zamiast wersji projekcyjnej) | ✅ Zrobione |
 
 Zmiana nazwy aplikacji na "Universal Pattern Generator" wykonana od razu (tytuł okna,
 README, launcher), niezależnie od numeru fazy.
@@ -67,52 +69,79 @@ Plik `pipe_perforation_app.py` zostaje na razie jako punkt wejścia w Fazie 1
 `pipe_mode.py` + `main.py`, po czym stanie się przestarzały (zastąpiony przez
 `main.py`).
 
-## 3. Tab 2 — sekcje i parametry (specyfikacja V1)
+## 3. Tab 2 — sekcje i parametry (stan aktualny, zaktualizowany po Fazie 8)
+
+Sekcje Tab 2 zostały przeorganizowane, by liczba i logika kroków odpowiadały stylowi
+Tab 1 (obiekt → stempel → szyk → [opcjonalne skalowanie] → operacje → projekt),
+zamiast pierwotnych 7 sekcji z V1:
 
 **1. Bryła**
-- Wczytaj mesh (STL/OBJ/STEP) — ten sam `trimesh.load` + `repair_mesh_for_boolean`.
+- Wczytaj mesh (STL/OBJ/PLY/STEP) — ten sam `trimesh.load` + `repair_mesh_for_boolean`.
 - Kierunek osi głównej: X / Y / Z (domyślnie Z) — determinuje, co dalej oznacza "z"
   we wszystkich wzorach.
-- Auto-centrowanie na osi (X,Y→0) + opcja "ustaw podstawę bryły na 0".
-- Krawędzie / przezroczystość / wyśrodkuj kamerę — 1:1 jak dziś.
+- **🔧 Znajdź oś** (przycisk): automatyczne wyrównanie — najdłuższy wymiar bryły
+  ustawiany jako oś Z, środek geometryczny obiektu przesuwany do (0,0,0). Używa
+  prawdziwego oriented bounding box (`trimesh.bounds.oriented_bounds`), więc
+  działa poprawnie nawet gdy surowy skan jest zapisany "pod skosem" względem
+  osi pliku — sam osiowo-równoległy bounding box by tego nie wykrył.
+- Auto-centrowanie (`prepare_mesh_for_surface_work`): wyśrodkowanie na X/Y i ustawienie
+  podstawy bryły na Z=0 (domyślny tryb bez użycia "Znajdź oś").
+- Krawędzie (wireframe) / przezroczystość / wyśrodkuj kamerę / podpowiedź nawigacji
+  myszką — 1:1 jak w Tab 1 (sekcja "1. Rura").
 
 **2. Stempel**
-- Identyczna sekcja jak dziś: plik + widget myszką + halo/osie — bez zmian w UI.
-- Jeden slot na start (V1). Rozszerzenie do 2+ slotów później — dopisanie
-  (StampSlot jest już generyczną klasą), nie przepisywanie.
+- Wczytaj plik stempla, wyrównanie do lokalnej normalnej (ON/OFF).
+- **Uśrednianie kierunku normalnej** (promień w mm) — przeniesione tu z dawnej sekcji
+  "Umieszczenie na powierzchni", bo to ustawienie orientacji stempla, nie szyku.
+- **Zagłębienie / odsunięcie od powierzchni (mm)** — dawny "offset względem normalnej",
+  też przeniesiony tu z tego samego powodu.
+- Jeden slot na start (V1). Rozszerzenie do 2+ slotów później.
 
-**3. Umieszczenie na powierzchni**
-- **Jedna, uniwersalna metoda**: każdy punkt spirali generowanej wokół osi jest
-  rzutowany na najbliższy punkt siatki (`mesh.nearest.on_surface` w trimesh).
-  Stamtąd bierzemy normalną (z trójkąta, na który trafił rzut) i realną odległość
-  punktu od osi. Żadna symetria obrotowa nie jest zakładana — działa też na
-  krzywych/asymetrycznych bryłach. Brak dropdownu "Projection Method".
-- Wyrównanie do normalnej: ON/OFF (OFF = stempel trzyma stałą orientację globalną).
-- Offset wzdłuż normalnej (mm) — dodatni odsuwa stempel od powierzchni, ujemny
-  zagłębia.
+**3. Szyk na Powierzchni** (scalenie dawnych sekcji 3 "Umieszczenie" + 4 "Gęstość")
+- **Domyślna metoda: rzut promieniowy z osi obiektu.** Każdy punkt idealnej
+  spirali generowanej wokół osi jest rzutowany na wspólny kąt/wysokość na
+  osi, a następnie wysyłany jest promień na zewnątrz (`mesh.ray.intersects_location`,
+  najbliższe trafienie) — dokładnie jak działko laserowe obracające się wokół
+  osi i przesuwające się góra-dół, tworzące punkt lokalnie prostopadły do
+  powierzchni. Dzięki temu wzór poprawnie podąża za LOKALNĄ średnicą bryły
+  (np. szyjka vs. brzuch butelki), zamiast "przeskakiwać" do najbliższego
+  punktu w przestrzeni 3D niezależnie od zamierzonej wysokości. Gdy promień
+  nie trafi w siatkę (dziura, oś poza bryłą w danym miejscu), używany jest
+  fallback najbliższego punktu (`mesh.nearest.on_surface`).
+- Normalna bierze się z trójkąta trafionego promieniem (lub, w fallbacku,
+  z trójkąta najbliższego punktu).
+- Promień bazowy szyku (mm) — promień pomocniczego "walca roboczego" do generowania
+  siatki punktów przed rzutem na powierzchnię (wpływa tylko na kąt/wysokość
+  idealnego punktu, nie na wynik rzutu promieniowego).
+- Zasięg wzorca wzdłuż osi: początek/koniec (dół/góra) lub wysokość, gdy dół=góra=0
+  (`resolve_pattern_span`) — zawsze liczony od FAKTYCZNEJ podstawy bryły wzdłuż
+  wybranej osi, niezależnie czy zero układu współrzędnych to podstawa (tryb
+  bez auto-wyrównania) czy środek obiektu (po "Znajdź oś").
+- Skok spirali, liczba rzędów, stemple na rząd, kąt między rzędami — te same parametry
+  co w Tab 1 ("3. Szyk Spiralny").
+- Ostrzeżenie o minimalnym odstępie (checkbox + wartość mm) — nie automatyczny filtr,
+  tylko ostrzeżenie z potwierdzeniem (jak "Duży szyk – potwierdź").
+- **Wyglądzanie dla siatek ze skanu**: rzutowanie promieni działa na dedykowanej,
+  cache'owanej kopii siatki (ograniczonej do ~150k trójkątów, niezależnie od
+  rozmiaru oryginalnej siatki), która jest najpierw naprawiana
+  (`repair_mesh_for_boolean` — łatanie dziur, naprawa normalnych) a potem
+  wygładzana filtrem Taubina (usuwa szum skanu bez kurczenia kształtu).
+  Dodatkowo każdy rząd ścieżki jest uśredniany (moving average) i "przyklejany"
+  z powrotem do wygładzonej powierzchni, dając gładką linię zamiast
+  poszarpanej ścieżki kopiującej każdy lokalny defekt siatki.
 
-**4. Gęstość rozmieszczenia**
-- Bez wyboru trybu — jedna metoda jak w Pipe Mode (skok spirali przelicza się
-  wprost na kąt): skok spirali, liczba rzędów, stemple na rząd, kąt między rzędami,
-  offset Z między rzędami, margines górny, liczba segmentów Z — te same parametry
-  co dziś w sekcji "Szyk Spiralny", przeniesione bez zmian (`segment_pipe()` już
-  dziś tnie na sekcje dowolny mesh, nie tylko rurę).
-- Minimalny odstęp między stemplami (mm) — nowość: osobny checkbox bezpieczeństwa,
-  działa niezależnie od reszty. Nie automatyczny filtr, tylko ostrzeżenie
-  (analogicznie do dzisiejszego "Duży szyk – potwierdź"). Liczymy, informujemy,
-  użytkownik decyduje.
+**4. Skalowanie Stempla**
+- Włącz skalowanie (checkbox), skala minimalna, skala maksymalna (mnożnik).
+- Mapowanie liniowe względem realnego zakresu promienia rzutowanych punktów.
 
-**5. Skalowanie stempla**
-- Włącz skalowanie (checkbox), Min Scale, Max Scale (mnożnik, np. 0.5–1.5).
-- Mapowanie liniowe względem realnego zakresu promienia bryły (auto-wykryty
-  r_min/r_max na podstawie rzutowanych punktów), z możliwością ręcznego
-  nadpisania zakresu.
+**5. Operacje i Eksport**
+- "Generuj Podgląd Szyku", "🔨 WYKONAJ OPERACJĘ BOOLEAN", "Eksportuj Wynik (STL / OBJ)"
+  — nazwy ujednolicone z Tab 1.
+- Przełącznik wireframe ("Pokaż krawędzie siatki") działa spójnie: bryła źródłowa,
+  podgląd stempli ("duchy") i wynik operacji Boolean używają tego samego ustawienia
+  (`_refresh_mesh_preview` przerysowuje całą scenę na podstawie aktualnego stanu).
 
-**6. Boolean i Eksport**
-- UNION/DIFFERENCE, "Wykonaj operację Boolean" — jak dziś.
-- Eksport: **STL + OBJ** (bez STEP, bez PLY w V1 — trywialne dodanie później).
-
-**7. Projekt i Sesja** — wspólne z Tab 1.
+**6. Projekt i Sesja** — wspólne z Tab 1 ("Zapisz/Wczytaj Projekt (JSON)").
 
 ## 4. Jak to działa pod maską (algorytm Tab 2)
 
@@ -121,14 +150,21 @@ Plik `pipe_perforation_app.py` zostaje na razie jako punkt wejścia w Fazie 1
    do rzutowania, nie profil). Reużywa logikę z `generate_hole_positions`,
    oderwaną od stałego promienia rury.
 
-3. Rzut na najbliższą powierzchnię (`mesh.nearest.on_surface`) — prostsze i
-   odporniejsze niż raycasting (nie ma problemu z brakiem trafienia / wieloma
-   trafieniami przy wklęsłych kształtach). Wolniejsze niż czysto analityczny
-   Pipe Mode; trimesh ma pod spodem strukturę przyspieszającą takie zapytania —
-   realny test wydajności w Fazie 5. Przy dużych szykach prawdopodobnie potrzebny
-   będzie podobny system limitów jak dziś (`MAX_TOTAL_STAMPS_WARN/HARD`).
+3. Rzut na powierzchnię — **domyślnie promieniowy z osi obiektu**
+   (`mesh.ray.intersects_location`, najbliższe trafienie wzdłuż promienia),
+   z fallbackiem do najbliższego punktu (`mesh.nearest.on_surface`) gdy promień
+   nie trafi w siatkę. Rzut promieniowy poprawnie podąża za lokalną średnicą
+   bryły (kluczowe dla kształtów typu butelka/wazon z dużą różnicą średnicy
+   wzdłuż osi), czego sam `nearest.on_surface` nie gwarantował — potrafił
+   "przeskoczyć" do fizycznie najbliższego punktu w przestrzeni 3D, który mógł
+   być na zupełnie innej wysokości niż zamierzony punkt wzorca. Dla wydajności
+   na dużych siatkach ze skanu (miliony trójkątów) rzutowanie zawsze działa
+   na dedykowanej, cache'owanej, uproszczonej (~150k trójkątów), naprawionej
+   i wygładzonej (filtr Taubina) kopii siatki — rzutowanie promieni na pełnej
+   surowej siatce byłoby zbyt wolne i zawieszało UI.
 
-4. Normalna z trójkąta, na który trafił rzut.
+4. Normalna z trójkąta, na który trafił promień (lub, w fallbacku, z trójkąta
+   najbliższego punktu).
 
 5. Orientacja stempla wg lokalnej normalnej w punkcie zaczepienia — **sedno różnicy
    względem Pipe Mode**. Dzisiejszy `hole_transform` obraca `base_transform` sztywno
