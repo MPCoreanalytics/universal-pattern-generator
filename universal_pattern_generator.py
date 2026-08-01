@@ -33,8 +33,15 @@ from shared_core import (
     DARK_ACCENT_ORANGE, DARK_ACCENT_CYAN, DARK_ACCENT_YELLOW,
     DARK_INPUT_BG,
     CustomDoubleSpinBox, CustomSpinBox, CollapsibleSection, repair_mesh_for_boolean,
+    ComputeWorker,
 )
 from pipe_mode import generate_hole_positions
+
+# Sentinel u\u017cywany przez `_build_stamp_copy` do odr\u00f3\u017cnienia "nie podano delty, policz
+# sam" od jawnego `None` (brak korekty r\u0119cznej) - nie mo\u017cna do tego u\u017cy\u0107 zwyk\u0142ego
+# stringa, bo por\u00f3wnanie tablicy numpy z napisem zwraca tablic\u0119 bool, a nie skalar,
+# co psuje `if manual_delta == ...` (ValueError: ambiguous truth value).
+_AUTO_DELTA = object()
 
 
 def compute_scale_for_radius(radius, radius_min, radius_max, scale_min, scale_max):
@@ -50,20 +57,108 @@ def compute_scale_for_radius(radius, radius_min, radius_max, scale_min, scale_ma
 
 
 def check_min_spacing(placements, min_spacing):
-    """Return True and the minimum offending distance when placements are too close."""
+    """Return True and the minimum offending distance when placements are too close.
+
+    Uses a KD-tree nearest-neighbour query (O(n log n)) instead of the previous
+    all-pairs Python double loop (O(n^2)), which used to take many seconds (or
+    longer) for large patterns with hundreds/thousands of placements.
+    """
     if min_spacing <= 0 or len(placements) < 2:
         return False, None
     points = np.array([item[0] for item in placements], dtype=float)
     if len(points) < 2:
         return False, None
-    min_seen = None
-    for i in range(len(points)):
-        for j in range(i + 1, len(points)):
-            dist = float(np.linalg.norm(points[i] - points[j]))
-            if dist < min_spacing:
+    try:
+        from scipy.spatial import cKDTree
+        tree = cKDTree(points)
+        dists, _ = tree.query(points, k=2)
+        min_seen = float(np.min(dists[:, 1]))
+    except Exception:
+        # Awaryjny fallback (wolniejszy, ale zawsze dziala) - ta sama logika co poprzednio.
+        min_seen = None
+        for i in range(len(points)):
+            for j in range(i + 1, len(points)):
+                dist = float(np.linalg.norm(points[i] - points[j]))
                 if min_seen is None or dist < min_seen:
                     min_seen = dist
-    return min_seen is not None, min_seen
+    if min_seen is None:
+        return False, None
+    violates = min_seen < min_spacing
+    return violates, (min_seen if violates else None)
+
+
+def _boolean_batch_size(mesh):
+    """Adaptive batch size for grouping stamps before a boolean difference,
+    mirroring the approach already used successfully in shared_core.py for
+    Tab 1 (fewer, larger boolean calls instead of one call per stamp)."""
+    try:
+        n_faces = len(mesh.faces)
+    except Exception:
+        return 40
+    if n_faces < 100_000:
+        return 80
+    elif n_faces < 500_000:
+        return 40
+    else:
+        return 15
+
+
+def apply_stamps_batched(base_mesh, stamp_copies, progress_callback=None):
+    """Odejmij (boolean difference) listę już przygotowanych, przetransformowanych
+    kopii stempla od bryły bazowej, w partiach (batch) zamiast pojedynczo.
+
+    Stemple w każdej partii są najpierw łączone jednym `boolean.union`, a
+    dopiero potem partia jest odejmowana od wyniku jednym `boolean.difference`
+    - dzięki temu liczba kosztownych wywołań silnika boolean i napraw siatki
+    (`repair_mesh_for_boolean`) spada nawet kilkudziesięciokrotnie w porównaniu
+    do przetwarzania stempla po stemplu. Gdy cała partia się nie powiedzie,
+    stemple z niej są przetwarzane pojedynczo (jak poprzednio), więc pojedynczy
+    zły stempel nadal nie przerywa całej operacji.
+
+    Zwraca (wynikowa_bryla, liczba_zastosowanych, lista_bledow).
+    """
+    result = repair_mesh_for_boolean(base_mesh.copy())
+    total = len(stamp_copies)
+    applied = 0
+    errors = []
+    if total == 0:
+        return result, applied, errors
+    batch_size = max(1, _boolean_batch_size(result))
+    processed = 0
+    for start in range(0, total, batch_size):
+        batch = stamp_copies[start:start + batch_size]
+        batch_ok = False
+        if len(batch) > 1:
+            try:
+                combined_batch = trimesh.boolean.union(batch, engine='manifold', check_volume=False)
+            except Exception:
+                combined_batch = None
+            batch_to_apply = [combined_batch] if (combined_batch is not None and len(combined_batch.vertices) > 0) else batch
+        else:
+            batch_to_apply = batch
+        try:
+            candidate = trimesh.boolean.difference([result] + batch_to_apply, engine='manifold', check_volume=False)
+            if candidate is None or len(candidate.vertices) == 0:
+                raise ValueError("Boolean result is empty")
+            result = repair_mesh_for_boolean(candidate)
+            applied += len(batch)
+            batch_ok = True
+        except Exception:
+            batch_ok = False
+        if not batch_ok:
+            for local_idx, stamp_copy in enumerate(batch):
+                try:
+                    candidate = trimesh.boolean.difference([result, stamp_copy], engine='manifold', check_volume=False)
+                    if candidate is None or len(candidate.vertices) == 0:
+                        raise ValueError("Boolean result is empty")
+                    result = repair_mesh_for_boolean(candidate)
+                    applied += 1
+                except Exception as exc_single:
+                    errors.append(f"Stempel #{start + local_idx + 1}: {exc_single}")
+        processed += len(batch)
+        if progress_callback:
+            progress_callback(processed, total)
+    return result, applied, errors
 
 
 def resolve_pattern_span(bottom_value, top_value, fallback_height):
@@ -249,6 +344,8 @@ class SurfaceModeTab(QWidget):
         self.mesh_path = None
         self.stamp_path = None
         self._axis_actor_name = None
+        self._active_worker = None
+        self._pending_boolean_total = 0
         self.setup_ui()
 
     def setup_ui(self):
@@ -1176,9 +1273,7 @@ class SurfaceModeTab(QWidget):
             if self.stamp_mesh is not None:
                 self._add_working_stamp_preview()
         elif self._last_placements:
-            for anchor, normal, scale in self._last_placements:
-                self._add_stamp_preview(anchor, normal, scale=scale)
-                self._add_landing_marker(anchor)
+            self._add_stamps_batch_preview(self._last_placements)
         elif self.stamp_mesh is not None:
             self._add_working_stamp_preview()
 
@@ -1256,6 +1351,8 @@ class SurfaceModeTab(QWidget):
             self.update_status()
 
     def perform_boolean(self):
+        if self._is_busy:
+            return
         if self.mesh is None:
             QMessageBox.warning(self, "Brak bryły", "Najpierw wczytaj bryłę.")
             return
@@ -1299,46 +1396,80 @@ class SurfaceModeTab(QWidget):
                     return
 
         self._is_busy = True
+        self.btn_boolean.setEnabled(False)
         self.update_status()
         QApplication.processEvents()
-        try:
-            result = self.mesh.copy()
-            result = repair_mesh_for_boolean(result)
-            applied = 0
-            for idx, (point, normal, scale) in enumerate(placements):
-                stamp_copy = self._build_stamp_copy(point, normal, scale)
-                if stamp_copy is None:
-                    continue
-                previous_result = result
-                try:
-                    candidate = trimesh.boolean.difference([result, stamp_copy], engine='manifold', check_volume=False)
-                    if candidate is None or len(candidate.vertices) == 0:
-                        raise ValueError("Boolean result is empty")
-                    result = repair_mesh_for_boolean(candidate)
-                    applied += 1
-                except Exception as exc:
-                    result = previous_result
-                    self.log(f"[Tab 2] Nie udało się dodać stempla #{idx + 1}: {exc}")
-                    continue
 
-            if result is None or len(result.vertices) == 0:
-                QMessageBox.critical(self, "Błąd Boolean", "Operacja Boolean nie wygenerowała poprawnej bryły.")
-                return
+        # Delta ustawienia recznego liczymy RAZ (patrz _compute_manual_pose_delta) -
+        # zamiast rzutowac ten sam punkt odniesienia na powierzchnie dla kazdego
+        # pojedynczego stempla w petli.
+        manual_delta = self._compute_manual_pose_delta()
+        stamp_copies = []
+        for point, normal, scale in placements:
+            stamp_copy = self._build_stamp_copy(point, normal, scale, manual_delta=manual_delta)
+            if stamp_copy is not None:
+                stamp_copies.append(stamp_copy)
 
-            self.result_mesh = result
-            self._last_placements = []
-            self._refresh_mesh_preview()
-            self.log(f"[Tab 2] Przygotowano {len(placements)} miejsc, zastosowano {applied} stempli.")
-            if applied == 0:
-                QMessageBox.warning(
-                    self,
-                    "Brak zastosowanych stempli",
-                    "Operacja Boolean zakończyła się, ale żaden stempel nie został zastosowany. "
-                    "Wynik jest identyczny z wczytaną bryłą - sprawdź log po szczegóły błędów.",
-                )
-        finally:
+        if not stamp_copies:
             self._is_busy = False
+            self.btn_boolean.setEnabled(True)
             self.update_status()
+            QMessageBox.critical(self, "Błąd Boolean", "Nie udało się przygotować żadnej kopii stempla.")
+            return
+
+        self._pending_boolean_total = len(placements)
+        mesh_snapshot = self.mesh.copy()
+
+        def _compute(progress_callback=None):
+            return apply_stamps_batched(mesh_snapshot, stamp_copies, progress_callback=progress_callback)
+
+        self.log(f"[Tab 2] Uruchamiam operację Boolean w tle dla {len(stamp_copies)} stempli (partiami)...")
+        worker = ComputeWorker(_compute)
+        worker.progress.connect(self._on_boolean_progress)
+        worker.finished_ok.connect(self._on_boolean_finished)
+        worker.finished_err.connect(self._on_boolean_error)
+        self._active_worker = worker
+        worker.start()
+
+    def _on_boolean_progress(self, current, total):
+        total = max(1, total)
+        pct = int(100 * current / total)
+        self._update_status_overlay(f"⏳ Operacja Boolean: {current}/{total} stempli ({pct}%)", color=DARK_ACCENT_ORANGE, font_size=14)
+
+    def _on_boolean_finished(self, result_data):
+        self._is_busy = False
+        self.btn_boolean.setEnabled(True)
+        self._active_worker = None
+        result, applied, errors = result_data
+        total = getattr(self, "_pending_boolean_total", applied)
+        if result is None or len(result.vertices) == 0:
+            self.update_status()
+            QMessageBox.critical(self, "Błąd Boolean", "Operacja Boolean nie wygenerowała poprawnej bryły.")
+            return
+
+        self.result_mesh = result
+        self._last_placements = []
+        self._refresh_mesh_preview()
+        self.log(f"[Tab 2] Przygotowano {total} miejsc, zastosowano {applied} stempli.")
+        for err in errors[:20]:
+            self.log(f"[Tab 2] {err}")
+        if len(errors) > 20:
+            self.log(f"[Tab 2] ... oraz {len(errors) - 20} kolejnych błędów (pominięto w logu).")
+        if applied == 0:
+            QMessageBox.warning(
+                self,
+                "Brak zastosowanych stempli",
+                "Operacja Boolean zakończyła się, ale żaden stempel nie został zastosowany. "
+                "Wynik jest identyczny z wczytaną bryłą - sprawdź log po szczegóły błędów.",
+            )
+
+    def _on_boolean_error(self, msg):
+        self._is_busy = False
+        self.btn_boolean.setEnabled(True)
+        self._active_worker = None
+        self.log(f"[Tab 2] [BŁĄD] Operacja Boolean nie powiodła się: {msg}")
+        self.update_status()
+        QMessageBox.critical(self, "Błąd Boolean", msg)
 
     def export_result(self):
         if self.result_mesh is None:
@@ -2152,40 +2283,63 @@ class SurfaceModeTab(QWidget):
             name=name,
         )
         self._preview_actor_names.append(name)
-        self.plotter.render()
 
-    def _add_stamp_preview(self, point, normal, scale=1.0):
-        if self.plotter is None or self.stamp_mesh is None:
-            return
-        stamp_preview = self._build_stamp_copy(point, normal, scale)
-        if stamp_preview is None:
-            return
-        mesh_pv = pv.wrap(stamp_preview)
-        name = f"surface_preview_{len(self._preview_actor_names)}"
-        self.plotter.add_mesh(
-            mesh_pv,
-            color=(0.95, 0.65, 0.2),
-            opacity=0.85,
-            show_edges=self.chk_edges.isChecked(),
-            name=name,
-        )
-        self._preview_actor_names.append(name)
-        self.plotter.render()
+    def _add_stamps_batch_preview(self, placements):
+        """Dodaj podgląd wszystkich stempli i znaczników lądowania NA RAZ, jako
+        dwie połączone siatki (zamiast osobnego aktora VTK + pełnego renderu
+        sceny na KAŻDY pojedynczy punkt szyku).
 
-    def _add_landing_marker(self, point):
-        if self.plotter is None:
+        Wcześniej dla N punktów szyku wykonywano N*2 wywołań `add_mesh` i N*2
+        pełnych renderów całej sceny (łącznie z dużą siatką bryły) - dla wzorów
+        liczących setki/tysiące punktów to było główne źródło "zamulenia" przy
+        generowaniu podglądu szyku. Scalenie w jedną siatkę na typ obiektu daje
+        dokładnie ten sam wygląd, ale przy stałej (bardzo małej) liczbie aktorów
+        i jednym renderze na końcu `_refresh_mesh_preview`.
+        """
+        if self.plotter is None or not placements:
             return
-        marker = pv.Sphere(radius=0.5, center=point)
-        name = f"surface_landing_{len(self._preview_actor_names)}"
-        self.plotter.add_mesh(
-            marker,
-            color=(0.95, 0.15, 0.15),
-            opacity=0.95,
-            show_edges=False,
-            name=name,
-        )
-        self._preview_actor_names.append(name)
-        self.plotter.render()
+        manual_delta = self._compute_manual_pose_delta()
+        stamp_copies = []
+        centers = []
+        for anchor, normal, scale in placements:
+            if self.stamp_mesh is not None:
+                stamp_copy = self._build_stamp_copy(anchor, normal, scale, manual_delta=manual_delta)
+                if stamp_copy is not None:
+                    stamp_copies.append(stamp_copy)
+            centers.append(anchor)
+        if stamp_copies:
+            try:
+                combined = trimesh.util.concatenate(stamp_copies) if len(stamp_copies) > 1 else stamp_copies[0]
+            except Exception:
+                combined = stamp_copies[0]
+            try:
+                mesh_pv = pv.wrap(combined)
+                name = "surface_preview_stamps"
+                self.plotter.add_mesh(
+                    mesh_pv,
+                    color=(0.95, 0.65, 0.2),
+                    opacity=0.85,
+                    show_edges=self.chk_edges.isChecked(),
+                    name=name,
+                )
+                self._preview_actor_names.append(name)
+            except Exception as exc:
+                self.log(f"[Tab 2] Nie udało się narysować podglądu stempli: {exc}")
+        if centers:
+            try:
+                centers_arr = np.asarray(centers, dtype=float)
+                markers = pv.PolyData(centers_arr).glyph(geom=pv.Sphere(radius=0.5), orient=False, scale=False)
+                name = "surface_landing_markers"
+                self.plotter.add_mesh(
+                    markers,
+                    color=(0.95, 0.15, 0.15),
+                    opacity=0.95,
+                    show_edges=False,
+                    name=name,
+                )
+                self._preview_actor_names.append(name)
+            except Exception as exc:
+                self.log(f"[Tab 2] Nie udało się narysować znaczników lądowania: {exc}")
 
     def _show_model_axes(self):
         mesh_ref = self._display_mesh if self._display_mesh is not None else self.mesh
@@ -2208,7 +2362,6 @@ class SurfaceModeTab(QWidget):
         self.plotter.add_mesh(line_y, color='green', line_width=3, name='surface_axis_y')
         self.plotter.add_mesh(line_z, color='blue', line_width=3, name='surface_axis_z')
         self._axis_actor_name = 'surface_axis_z'
-        self.plotter.render()
 
     def _add_result_preview(self, result_mesh):
         if self.plotter is None or result_mesh is None:
@@ -2223,9 +2376,37 @@ class SurfaceModeTab(QWidget):
             name=name,
         )
         self._preview_actor_names.append(name)
-        self.plotter.render()
 
-    def _build_stamp_copy(self, point, normal, scale=1.0):
+    def _compute_manual_pose_delta(self):
+        """Oblicz RAZ przesunięcie (delta) pomiędzy zapisaną ręczną pozycją
+        stempla a punktem odniesienia na ścieżce.
+
+        Ta sama delta jest potem używana dla KAŻDEGO punktu szyku, zamiast
+        ponownie rzutować punkt odniesienia na powierzchnię (ray casting) przy
+        każdym pojedynczym stemplu - dla wzorów z setkami/tysiącami punktów
+        było to główne, ukryte źródło zamulenia (ten sam wynik liczony od nowa
+        za każdym razem w pętli).
+        """
+        if not (self.stamp_position_confirmed and self._last_path_rows and self.combo_path_row.count() > 0):
+            return None
+        manual_transform = self._build_transform_from_params(
+            self.spin_stamp_x.value(),
+            self.spin_stamp_y.value(),
+            self.spin_stamp_z.value(),
+            self.spin_stamp_rx.value(),
+            self.spin_stamp_ry.value(),
+            self.spin_stamp_rz.value(),
+        )
+        ref_point, ref_normal = self._get_selected_path_endpoint(self._working_stamp_anchor_place)
+        if ref_point is None or ref_normal is None:
+            return None
+        ref_anchor = self._build_anchor_transform(ref_point + np.asarray(ref_normal, dtype=float) * self.spin_normal_offset.value(), ref_normal)
+        try:
+            return np.linalg.inv(ref_anchor) @ manual_transform
+        except Exception:
+            return None
+
+    def _build_stamp_copy(self, point, normal, scale=1.0, manual_delta=_AUTO_DELTA):
         if self.stamp_mesh is None:
             return None
         stamp_copy = self.stamp_mesh.copy()
@@ -2240,24 +2421,11 @@ class SurfaceModeTab(QWidget):
             stamp_copy.apply_scale(scale)
 
         final_transform = None
-        if self.stamp_position_confirmed and self._last_path_rows and self.combo_path_row.count() > 0:
-            manual_transform = self._build_transform_from_params(
-                self.spin_stamp_x.value(),
-                self.spin_stamp_y.value(),
-                self.spin_stamp_z.value(),
-                self.spin_stamp_rx.value(),
-                self.spin_stamp_ry.value(),
-                self.spin_stamp_rz.value(),
-            )
-            ref_point, ref_normal = self._get_selected_path_endpoint(self._working_stamp_anchor_place)
-            if ref_point is not None and ref_normal is not None:
-                ref_anchor = self._build_anchor_transform(ref_point + np.asarray(ref_normal, dtype=float) * self.spin_normal_offset.value(), ref_normal)
-                target_anchor = self._build_anchor_transform(point, normal)
-                try:
-                    delta = np.linalg.inv(ref_anchor) @ manual_transform
-                    final_transform = target_anchor @ delta
-                except Exception:
-                    final_transform = None
+        if manual_delta is _AUTO_DELTA:
+            manual_delta = self._compute_manual_pose_delta()
+        if manual_delta is not None:
+            target_anchor = self._build_anchor_transform(point, normal)
+            final_transform = target_anchor @ manual_delta
         if final_transform is None:
             final_transform = self._build_anchor_transform(point, normal)
 
