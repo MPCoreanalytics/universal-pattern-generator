@@ -476,7 +476,7 @@ class ComputeWorker(QThread):
             self.finished_err.emit(f"{e}\n{tb}")
 
 # ----------------------------------------------------------------------
-# GENERYCZNY SLOT STEMPLA (wspolny dla Pipe Mode i Surface Mode)
+# GENERYCZNY SLOT STEMPLA (wspolny dla Pipe Mode i Any Model Perforation)
 # ----------------------------------------------------------------------
 class StampSlot:
     def __init__(self, key, name, color):

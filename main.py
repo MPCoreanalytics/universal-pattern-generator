@@ -6,7 +6,7 @@ main.py - Universal Pattern Generator (punkt wejscia)
 Cienkie okno glowne. Trzyma wspolny widok 3D (plotter) i konsole logu,
 dzielone przez wszystkie zakladki:
   - Tab 1: Pipe Perforation (pipe_mode.PipeModeTab)
-  - Tab 2: Surface / Lamp Perforation (docelowo, na razie placeholder)
+    - Tab 2: Any Model Perforation
 
 Wydzielone z pipe_perforation_app.py w ramach Fazy 2 planu rozbudowy
 (zobacz PLAN_ROZBUDOWY.md).
@@ -54,7 +54,7 @@ class MainWindow(QMainWindow):
         self.mode_tabs.addTab(self.pipe_mode_tab, "1. Pipe Perforation")
 
         self.surface_mode_tab = SurfaceModeTab(plotter=self.plotter, log_fn=self.log)
-        self.mode_tabs.addTab(self.surface_mode_tab, "2. Surface / Lamp Perforation")
+        self.mode_tabs.addTab(self.surface_mode_tab, "2. Any Model Perforation")
         self.mode_tabs.currentChanged.connect(self._on_mode_tab_changed)
 
         splitter.addWidget(self.mode_tabs)

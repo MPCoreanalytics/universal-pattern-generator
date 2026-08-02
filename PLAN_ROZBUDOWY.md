@@ -1,7 +1,7 @@
 # Plan rozbudowy: Universal Pattern Generator
 
 > Ten dokument opisuje architekturę docelową, podział na pliki oraz fazy wdrożenia
-> rozbudowy obecnej aplikacji o **Tab 2 – Surface / Lamp Perforation** (uniwersalny
+> rozbudowy obecnej aplikacji o **Tab 2 – Any Model Perforation** (uniwersalny
 > generator wzoru perforacji na dowolnej wczytanej bryle). Aplikacja zmienia nazwę
 > na **Universal Pattern Generator**, pozostając jednym programem (jedno okno,
 > jedno uruchomienie), rozbitym na kilka plików źródłowych dla czytelności.
@@ -32,7 +32,7 @@ README, launcher), niezależnie od numeru fazy.
 - Jedna aplikacja, jedno okno (`MainWindow`), jeden `python main.py`.
 - **Tab 1 – Pipe Perforation**: dzisiejszy lewy panel (Rura / Stemple / Szyk Spiralny /
   Operacje i Eksport / Projekt i Sesja) — bez zmian funkcjonalnych.
-- **Tab 2 – Surface / Lamp Perforation**: nowy zestaw sekcji-akordeonów w tym samym
+- **Tab 2 – Any Model Perforation**: nowy zestaw sekcji-akordeonów w tym samym
   stylu wizualnym, do generowania wzoru na dowolnej bryle obrotowej/asymetrycznej.
 - `self.plotter` (widok 3D) i log są **wspólne** dla obu zakładek — jeden viewport,
   przełącza się tylko panel po lewej stronie. Dane z nieaktywnej zakładki zostają

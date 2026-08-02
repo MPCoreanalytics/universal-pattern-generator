@@ -9,7 +9,7 @@ Zawiera:
 - PipeModeTab: caly panel lewej strony Tab 1 + logika (dawny MainWindow),
   jako QWidget osadzany jako zakladka w oknie glownym (main.py). Otrzymuje
   wspolny plotter (widok 3D) i funkcje logujaca z zewnatrz - nie tworzy ich
-  sam, bo sa dzielone z Tab 2 (Surface / Lamp Perforation).
+    sam, bo sa dzielone z Tab 2 (Any Model Perforation).
 
 Wydzielone z pipe_perforation_app.py w ramach Fazy 2 planu rozbudowy
 (zobacz PLAN_ROZBUDOWY.md).

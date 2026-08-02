@@ -450,7 +450,7 @@ def align_mesh_to_longest_extent(mesh):
 
 
 class SurfaceModeTab(QWidget):
-    """Tab 2: Surface / Lamp Perforation z pierwszym działającym podglądem."""
+    """Tab 2: Any Model Perforation z pierwszym działającym podglądem."""
 
     def __init__(self, plotter, log_fn, parent=None):
         super().__init__(parent)
