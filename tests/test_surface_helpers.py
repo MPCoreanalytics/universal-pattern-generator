@@ -95,6 +95,21 @@ def test_extract_external_surface_mesh_keeps_fragmented_exterior_shells():
     assert len(filtered.faces) == len(combined.faces)
 
 
+def test_extract_external_surface_mesh_non_strict_returns_outer_shell_only():
+    bottom = trimesh.creation.box(extents=[10.0, 10.0, 8.0])
+    bottom.apply_translation([0.0, 0.0, 4.0])
+    middle = trimesh.creation.box(extents=[9.0, 9.0, 12.0])
+    middle.apply_translation([0.0, 0.0, 20.0])
+    top = trimesh.creation.box(extents=[10.0, 10.0, 8.0])
+    top.apply_translation([0.0, 0.0, 34.0])
+    combined = trimesh.util.concatenate([bottom, middle, top])
+
+    filtered = extract_external_surface_mesh(combined, strict=False)
+
+    assert filtered is not None
+    assert len(filtered.faces) < len(combined.faces)
+
+
 def test_align_mesh_to_longest_extent_handles_already_axis_aligned_box():
     mesh = trimesh.creation.box(extents=[3.0, 3.0, 10.0])
     aligned = align_mesh_to_longest_extent(mesh)

@@ -194,7 +194,7 @@ def smooth_path_points(points, window=5):
     return smoothed
 
 
-def extract_external_surface_mesh(mesh):
+def extract_external_surface_mesh(mesh, strict=True):
     """Keep only components that belong to the outer shell envelope.
 
     This is used for path/preview projection only. Internal floating geometry
@@ -251,10 +251,10 @@ def extract_external_surface_mesh(mesh):
             except Exception:
                 pass
 
-    # If the heuristic would drop a substantial fraction of the surface,
-    # keep the original mesh instead of risking that a valid exterior body
-    # was split into detached pieces by scan artifacts.
-    if total_area > 0.0 and outer_area / total_area < 0.95:
+    # In strict mode we keep the original mesh when the heuristic looks too
+    # aggressive. For Tab 2's working shell we can disable this guard and force
+    # the outer envelope, even if the source scan is fragmented.
+    if strict and total_area > 0.0 and outer_area / total_area < 0.95:
         return mesh
 
     if not outer_components:
@@ -506,6 +506,7 @@ class SurfaceModeTab(QWidget):
         self.project_path = None
         self.mesh_path = None
         self.stamp_path = None
+        self._source_mesh = None
         self._axis_actor_names = []
         self._active_worker = None
         self._pending_boolean_total = 0
@@ -1348,6 +1349,7 @@ class SurfaceModeTab(QWidget):
         self.project_path = None
         self.mesh_path = None
         self.stamp_path = None
+        self._source_mesh = None
         self._last_project_path = None
         self.combo_axis.setCurrentText("Z")
         self.chk_center.setChecked(True)
@@ -1686,7 +1688,8 @@ class SurfaceModeTab(QWidget):
     def perform_boolean(self):
         if self._is_busy:
             return
-        if self.mesh is None:
+        mesh_source = self._get_boolean_source_mesh()
+        if mesh_source is None:
             QMessageBox.warning(self, "Brak bryły", "Najpierw wczytaj bryłę.")
             return
         if self.stamp_mesh is None:
@@ -1773,7 +1776,7 @@ class SurfaceModeTab(QWidget):
                 return
 
             self._pending_boolean_total = len(placements)
-            mesh_snapshot = self.mesh.copy()
+            mesh_snapshot = mesh_source.copy()
 
             def _compute(progress_callback=None):
                 return apply_stamps_batched(mesh_snapshot, stamp_copies, progress_callback=progress_callback)
@@ -2174,46 +2177,58 @@ class SurfaceModeTab(QWidget):
         center_enabled = self.chk_center.isChecked()
 
         def _compute():
-            mesh = self._load_trimesh_geometry(path)
+            source_mesh = self._load_trimesh_geometry(path)
             if center_enabled:
-                mesh = prepare_mesh_for_surface_work(mesh)
+                source_mesh = prepare_mesh_for_surface_work(source_mesh)
+            working_mesh = extract_external_surface_mesh(source_mesh, strict=False)
+            if working_mesh is None:
+                working_mesh = source_mesh.copy()
             preprocessed = False
             source_faces = 0
+            working_faces = 0
             reduced_faces = 0
             try:
-                source_faces = int(len(mesh.faces))
+                source_faces = int(len(source_mesh.faces))
             except Exception:
                 source_faces = 0
-            if source_faces > 350000:
-                target_faces = 180000 if source_faces > 900000 else 240000
-                reduced = self._build_preview_mesh_impl(mesh, target_faces=target_faces, force=True)
-                if reduced is not None and len(reduced.faces) > 0 and len(reduced.faces) < source_faces:
-                    mesh = reduced
+            try:
+                working_faces = int(len(working_mesh.faces))
+            except Exception:
+                working_faces = 0
+            if working_faces > 350000:
+                target_faces = 180000 if working_faces > 900000 else 240000
+                reduced = self._build_preview_mesh_impl(working_mesh, target_faces=target_faces, force=True)
+                if reduced is not None and len(reduced.faces) > 0 and len(reduced.faces) < working_faces:
+                    working_mesh = reduced
                     preprocessed = True
-                    reduced_faces = int(len(mesh.faces))
+                    reduced_faces = int(len(working_mesh.faces))
                     try:
-                        mesh = repair_mesh_for_boolean(mesh)
+                        working_mesh = repair_mesh_for_boolean(working_mesh)
                     except Exception:
                         pass
                     try:
-                        smoothed = mesh.copy()
+                        smoothed = working_mesh.copy()
                         trimesh.smoothing.filter_taubin(smoothed, lamb=0.45, nu=-0.52, iterations=4)
-                        mesh = smoothed
+                        working_mesh = smoothed
                     except Exception:
                         pass
             return {
-                "mesh": mesh,
+                "source_mesh": source_mesh,
+                "working_mesh": working_mesh,
                 "source_faces": source_faces,
+                "working_faces": working_faces,
                 "preprocessed": preprocessed,
                 "reduced_faces": reduced_faces,
             }
 
         def _on_done(payload):
-            mesh = payload["mesh"]
-            self.mesh = mesh
+            source_mesh = payload["source_mesh"]
+            working_mesh = payload["working_mesh"]
+            self._source_mesh = source_mesh
+            self.mesh = working_mesh
             self._preview_mesh_generation_id += 1
-            self._display_mesh = mesh
-            self._path_preview_mesh = mesh
+            self._display_mesh = working_mesh
+            self._path_preview_mesh = working_mesh
             self._projection_mesh = None
             self._projection_mesh_fast = None
             self.mesh_path = path
@@ -2232,8 +2247,12 @@ class SurfaceModeTab(QWidget):
                     f"{payload.get('source_faces', 0)} -> {payload.get('reduced_faces', 0)} trójkątów "
                     "(uproszczenie + naprawa + lekkie wygładzenie)."
                 )
+            if payload.get("working_faces", 0) and payload.get("working_faces") != payload.get("source_faces"):
+                self.log(
+                    f"[Tab 2] Skorupa robocza zewnętrznej powierzchni: {payload.get('source_faces', 0)} -> {payload.get('working_faces', 0)} trójkątów."
+                )
             self._refresh_mesh_preview(reset_camera=True)
-            self._schedule_preview_mesh_build(mesh, target_faces=70000, kind="display")
+            self._schedule_preview_mesh_build(working_mesh, target_faces=70000, kind="display")
             self._mesh_load_worker = None
             self._is_busy = False
             self._hide_busy_preview_indicator()
@@ -2457,6 +2476,11 @@ class SurfaceModeTab(QWidget):
             return self._projection_mesh_fast
         self._projection_mesh = projection_mesh
         return self._projection_mesh
+
+    def _get_boolean_source_mesh(self):
+        if self._source_mesh is not None:
+            return self._source_mesh
+        return self.mesh
 
     def _prepare_projection_mesh_surface(self, mesh, fast_mode=False):
         """Napraw i wygładź siatkę używaną tylko do rzutowania promieni.

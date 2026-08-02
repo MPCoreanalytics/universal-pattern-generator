@@ -25,6 +25,7 @@ Repozytorium GitHub: https://github.com/MPCoreanalytics/universal-pattern-genera
 | 11 | Projekcja Tab 2 z bezpiecznej odległości na zewnątrz do środka (pierwsze trafienie na zewnętrznej powłoce), dalsze skrócenie ścieżki ray casting na surowych skanach | 🚧 W trakcie |
 | 12 | Regresja na realnym skanie butelki i płaskim stemplu z Desktop: gładki podgląd szyku, cache projekcji, weryfikacja pełnego pipeline Tab 2 na dużych plikach | 🚧 W trakcie |
 | 13 | Ładowanie dużych skanów bez eager build osobnej siatki path przy starcie; projekcyjny cache budowany dopiero przy faktycznym podglądzie szyku | 🚧 W trakcie |
+| 14 | Skorupa robocza Tab 2 dla szyku/projekcji/podglądu + oryginalna bryła tylko do finalnego Boolean; rozdzielenie warstwy obliczeniowej i warstwy wycinania | 🚧 W trakcie |
 
 Zmiana nazwy aplikacji na "Universal Pattern Generator" wykonana od razu (tytuł okna,
 README, launcher), niezależnie od numeru fazy.
