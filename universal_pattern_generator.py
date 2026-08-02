@@ -227,7 +227,13 @@ def extract_external_surface_mesh(mesh):
     touch_tol = np.maximum(1e-6, global_extent * 0.02)
 
     outer_components = []
+    outer_area = 0.0
+    total_area = 0.0
     for comp in components:
+        try:
+            total_area += float(getattr(comp, "area", 0.0) or 0.0)
+        except Exception:
+            pass
         try:
             cb = np.asarray(comp.bounds, dtype=float)
             cmin = cb[0]
@@ -240,6 +246,16 @@ def extract_external_surface_mesh(mesh):
             touches_outer_envelope = False
         if touches_outer_envelope:
             outer_components.append(comp)
+            try:
+                outer_area += float(getattr(comp, "area", 0.0) or 0.0)
+            except Exception:
+                pass
+
+    # If the heuristic would drop a substantial fraction of the surface,
+    # keep the original mesh instead of risking that a valid exterior body
+    # was split into detached pieces by scan artifacts.
+    if total_area > 0.0 and outer_area / total_area < 0.95:
+        return mesh
 
     if not outer_components:
         # Fallback: keep one most likely outer component.
@@ -490,7 +506,7 @@ class SurfaceModeTab(QWidget):
         self.project_path = None
         self.mesh_path = None
         self.stamp_path = None
-        self._axis_actor_name = None
+        self._axis_actor_names = []
         self._active_worker = None
         self._pending_boolean_total = 0
         self._preview_mesh_generation_id = 0
@@ -1552,7 +1568,8 @@ class SurfaceModeTab(QWidget):
 
         def _compute():
             projected_points, _normals, row_ids, _raw_points = self._generate_surface_projection_data(for_preview=True)
-            rows = self._build_path_rows(projected_points, row_ids, raw_points=None, fast_preview=False)
+            rows = self._build_path_rows(projected_points, row_ids, raw_points=_raw_points, fast_preview=False)
+            rows = self._apply_preview_density_to_rows(rows, density_percent)
             return projected_points, row_ids, rows
 
         def _on_done(result):
@@ -1682,67 +1699,95 @@ class SurfaceModeTab(QWidget):
             QMessageBox.warning(self, "Brak zapisanej pozycji stempla", "Najpierw ustaw i zapisz pozycję bazową stempla.")
             return
 
-        placements = self._generate_surface_layout()
-        if not placements:
-            self.log("[Tab 2] Nie wygenerowano pozycji do operacji Boolean - sprawdź parametry szyku i promień bazowy.")
-            return
+        self._is_busy = True
+        self.btn_boolean.setEnabled(False)
+        self._show_busy_preview_indicator("Obliczam rozmieszczenie stempli do Boolean...")
+        self.update_status()
 
-        if len(placements) > 2000:
-            reply = QMessageBox.question(
-                self,
-                "Duży zestaw stempli",
-                f"Zostanie zastosowanych {len(placements)} stempli. Czy kontynuować?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if reply != QMessageBox.Yes:
+        def _compute():
+            placements = self._generate_surface_layout()
+            if not placements:
+                return {"placements": [], "stamp_copies": []}
+
+            # Delta ustawienia recznego liczymy RAZ (patrz _compute_manual_pose_delta) -
+            # zamiast rzutowac ten sam punkt odniesienia na powierzchnie dla kazdego
+            # pojedynczego stempla w petli.
+            manual_delta = self._compute_manual_pose_delta()
+            stamp_copies = []
+            for point, normal, scale in placements:
+                stamp_copy = self._build_stamp_copy(point, normal, scale, manual_delta=manual_delta)
+                if stamp_copy is not None:
+                    stamp_copies.append(stamp_copy)
+            return {"placements": placements, "stamp_copies": stamp_copies}
+
+        def _on_layout_ready(payload):
+            self._active_worker = None
+            placements = payload.get("placements", [])
+            stamp_copies = payload.get("stamp_copies", [])
+            if not placements:
+                self._is_busy = False
+                self.btn_boolean.setEnabled(True)
+                self._hide_busy_preview_indicator()
+                self.update_status()
+                self.log("[Tab 2] Nie wygenerowano pozycji do operacji Boolean - sprawdź parametry szyku i promień bazowy.")
                 return
 
-        if self.chk_min_spacing.isChecked():
-            violates, min_distance = check_min_spacing(placements, self.spin_min_spacing.value())
-            if violates:
+            if len(placements) > 2000:
                 reply = QMessageBox.question(
                     self,
-                    "Minimalny odstęp naruszony",
-                    f"Znaleziono miejsca z odległością {min_distance:.2f} mm, mniejszą niż minimalny odstęp {self.spin_min_spacing.value():.2f} mm. Czy kontynuować?",
+                    "Duży zestaw stempli",
+                    f"Zostanie zastosowanych {len(placements)} stempli. Czy kontynuować?",
                     QMessageBox.Yes | QMessageBox.No,
                     QMessageBox.No,
                 )
                 if reply != QMessageBox.Yes:
+                    self._is_busy = False
+                    self.btn_boolean.setEnabled(True)
+                    self._hide_busy_preview_indicator()
+                    self.update_status()
                     return
 
-        self._is_busy = True
-        self.btn_boolean.setEnabled(False)
-        self.update_status()
-        QApplication.processEvents()
+            if self.chk_min_spacing.isChecked():
+                violates, min_distance = check_min_spacing(placements, self.spin_min_spacing.value())
+                if violates:
+                    reply = QMessageBox.question(
+                        self,
+                        "Minimalny odstęp naruszony",
+                        f"Znaleziono miejsca z odległością {min_distance:.2f} mm, mniejszą niż minimalny odstęp {self.spin_min_spacing.value():.2f} mm. Czy kontynuować?",
+                        QMessageBox.Yes | QMessageBox.No,
+                        QMessageBox.No,
+                    )
+                    if reply != QMessageBox.Yes:
+                        self._is_busy = False
+                        self.btn_boolean.setEnabled(True)
+                        self._hide_busy_preview_indicator()
+                        self.update_status()
+                        return
 
-        # Delta ustawienia recznego liczymy RAZ (patrz _compute_manual_pose_delta) -
-        # zamiast rzutowac ten sam punkt odniesienia na powierzchnie dla kazdego
-        # pojedynczego stempla w petli.
-        manual_delta = self._compute_manual_pose_delta()
-        stamp_copies = []
-        for point, normal, scale in placements:
-            stamp_copy = self._build_stamp_copy(point, normal, scale, manual_delta=manual_delta)
-            if stamp_copy is not None:
-                stamp_copies.append(stamp_copy)
+            if not stamp_copies:
+                self._is_busy = False
+                self.btn_boolean.setEnabled(True)
+                self._hide_busy_preview_indicator()
+                self.update_status()
+                QMessageBox.critical(self, "Błąd Boolean", "Nie udało się przygotować żadnej kopii stempla.")
+                return
 
-        if not stamp_copies:
-            self._is_busy = False
-            self.btn_boolean.setEnabled(True)
-            self.update_status()
-            QMessageBox.critical(self, "Błąd Boolean", "Nie udało się przygotować żadnej kopii stempla.")
-            return
+            self._pending_boolean_total = len(placements)
+            mesh_snapshot = self.mesh.copy()
 
-        self._pending_boolean_total = len(placements)
-        mesh_snapshot = self.mesh.copy()
+            def _compute(progress_callback=None):
+                return apply_stamps_batched(mesh_snapshot, stamp_copies, progress_callback=progress_callback)
 
-        def _compute(progress_callback=None):
-            return apply_stamps_batched(mesh_snapshot, stamp_copies, progress_callback=progress_callback)
+            self.log(f"[Tab 2] Uruchamiam operację Boolean w tle dla {len(stamp_copies)} stempli (partiami)...")
+            worker = ComputeWorker(_compute)
+            worker.progress.connect(self._on_boolean_progress)
+            worker.finished_ok.connect(self._on_boolean_finished)
+            worker.finished_err.connect(self._on_boolean_error)
+            self._active_worker = worker
+            worker.start()
 
-        self.log(f"[Tab 2] Uruchamiam operację Boolean w tle dla {len(stamp_copies)} stempli (partiami)...")
         worker = ComputeWorker(_compute)
-        worker.progress.connect(self._on_boolean_progress)
-        worker.finished_ok.connect(self._on_boolean_finished)
+        worker.finished_ok.connect(_on_layout_ready)
         worker.finished_err.connect(self._on_boolean_error)
         self._active_worker = worker
         worker.start()
@@ -1783,6 +1828,7 @@ class SurfaceModeTab(QWidget):
         self._is_busy = False
         self.btn_boolean.setEnabled(True)
         self._active_worker = None
+        self._hide_busy_preview_indicator()
         self.log(f"[Tab 2] [BŁĄD] Operacja Boolean nie powiodła się: {msg}")
         self.update_status()
         QMessageBox.critical(self, "Błąd Boolean", msg)
@@ -2099,8 +2145,9 @@ class SurfaceModeTab(QWidget):
                 return
             if kind == "display":
                 self._display_mesh = result if result is not None else mesh
+                self._projection_mesh_fast = self._display_mesh
             elif kind == "path":
-                self._path_preview_mesh = result if result is not None else mesh
+                self._projection_mesh_fast = result if result is not None else mesh
             self._refresh_mesh_preview()
             self._hide_busy_preview_indicator()
 
@@ -2187,7 +2234,6 @@ class SurfaceModeTab(QWidget):
                 )
             self._refresh_mesh_preview(reset_camera=True)
             self._schedule_preview_mesh_build(mesh, target_faces=70000, kind="display")
-            self._schedule_preview_mesh_build(mesh, target_faces=40000, kind="path")
             self._mesh_load_worker = None
             self._is_busy = False
             self._hide_busy_preview_indicator()
@@ -2232,17 +2278,15 @@ class SurfaceModeTab(QWidget):
     def _project_points_to_surface(self, points, mesh_override=None, axis_vec=None):
         """Rzutuj punkty idealnego szyku na rzeczywistą powierzchnię bryły.
 
-        Domyślna metoda to rzut promieniowy od osi obiektu (jak nawijanie drutu
-        na rdzeń o zmiennej średnicy) - dla każdego punktu wyznaczamy jego rzut
-        na oś (ten sam kąt/wysokość) i strzelamy promieniem na zewnątrz, szukając
-        pierwszego trafienia w siatkę. Dzięki temu punkt zawsze ląduje na
-        lokalnej średnicy bryły w danym miejscu, a nie na "najbliższym punkcie"
-        w przestrzeni 3D, co potrafiło przeskakiwać w złe miejsce przy dużych
-        różnicach średnicy (np. szyjka vs. brzuch butelki).
+        Domyślna metoda najpierw wysyła promień z bezpiecznej odległości NA ZEWNĄTRZ
+        do osi obiektu. Dzięki temu pierwsze trafienie jest zewnętrzną powłoką,
+        a nie przypadkową wewnętrzną ścianką albo fragmentem szumu skanu. To jest
+        ważne zwłaszcza na szyjce butelki, gdzie wąski przekrój i artefakty skanu
+        potrafiły powodować poszarpany, skaczący przebieg ścieżki.
 
         Gdy promień nie trafi w siatkę (np. oś wypada poza bryłą w danym miejscu,
-        albo mesh nie jest zamknięty), używamy jako fallback najbliższego punktu
-        na powierzchni (poprzednie zachowanie).
+        albo mesh nie jest zamknięty), używamy jako fallback klasycznego rzutu od
+        osi na zewnątrz, a dopiero na końcu najbliższego punktu na powierzchni.
         """
         mesh_ref = mesh_override if mesh_override is not None else self.mesh
         if mesh_ref is None:
@@ -2275,36 +2319,32 @@ class SurfaceModeTab(QWidget):
                 valid = radial_len > 1e-6
                 if np.any(valid):
                     valid_indices = np.where(valid)[0]
-                    ray_origins = axis_points[valid]
-                    ray_directions = radial_vec[valid] / radial_len[valid, None]
+                    try:
+                        bbox = mesh_ref.bounds
+                        diag = float(np.linalg.norm(np.asarray(bbox[1]) - np.asarray(bbox[0])))
+                    except Exception:
+                        diag = 1000.0
+                    outside_dist = max(diag * 1.25, 100.0)
+                    ray_origins = points[valid] + radial_dirs[valid] * outside_dist
+                    ray_directions = -radial_dirs[valid]
                     try:
                         locations, index_ray, index_tri = mesh_ref.ray.intersects_location(
                             ray_origins=ray_origins,
                             ray_directions=ray_directions,
-                            multiple_hits=True,
+                            multiple_hits=False,
                         )
                     except Exception:
                         locations = np.zeros((0, 3))
                         index_ray = np.zeros(0, dtype=int)
                         index_tri = np.zeros(0, dtype=int)
                     if len(locations) > 0:
-                        dists = np.linalg.norm(locations - ray_origins[index_ray], axis=1)
-                        best_dist = {}
-                        best_loc = {}
-                        best_tri = {}
                         for local_idx in range(len(locations)):
                             ray_i = int(index_ray[local_idx])
-                            d = float(dists[local_idx])
-                            if ray_i not in best_dist or d < best_dist[ray_i]:
-                                best_dist[ray_i] = d
-                                best_loc[ray_i] = locations[local_idx]
-                                best_tri[ray_i] = int(index_tri[local_idx])
-                        for ray_i, loc in best_loc.items():
                             orig_idx = valid_indices[ray_i]
-                            projected[orig_idx] = loc
+                            projected[orig_idx] = locations[local_idx]
                             hit_mask[orig_idx] = True
                             try:
-                                face_normal = mesh_ref.face_normals[best_tri[ray_i]]
+                                face_normal = mesh_ref.face_normals[int(index_tri[local_idx])]
                                 face_norm_len = np.linalg.norm(face_normal)
                                 if face_norm_len > 1e-9:
                                     normals[orig_idx] = face_normal / face_norm_len
@@ -2317,41 +2357,25 @@ class SurfaceModeTab(QWidget):
             if np.any(valid_second):
                 local_idx = remaining_idx[valid_second]
                 try:
-                    bbox = mesh_ref.bounds
-                    diag = float(np.linalg.norm(np.asarray(bbox[1]) - np.asarray(bbox[0])))
-                except Exception:
-                    diag = 1000.0
-                outside_dist = max(diag * 1.25, 100.0)
-                ray_origins2 = points[local_idx] + radial_dirs[local_idx] * outside_dist
-                ray_dirs2 = -radial_dirs[local_idx]
-                try:
+                    ray_origins2 = axis_points[local_idx]
+                    ray_dirs2 = radial_dirs[local_idx]
                     locations2, index_ray2, index_tri2 = mesh_ref.ray.intersects_location(
                         ray_origins=ray_origins2,
                         ray_directions=ray_dirs2,
-                        multiple_hits=True,
+                        multiple_hits=False,
                     )
                 except Exception:
                     locations2 = np.zeros((0, 3))
                     index_ray2 = np.zeros(0, dtype=int)
                     index_tri2 = np.zeros(0, dtype=int)
                 if len(locations2) > 0:
-                    dists2 = np.linalg.norm(locations2 - ray_origins2[index_ray2], axis=1)
-                    best_dist2 = {}
-                    best_loc2 = {}
-                    best_tri2 = {}
                     for local_i in range(len(locations2)):
                         ray_i = int(index_ray2[local_i])
-                        d = float(dists2[local_i])
-                        if ray_i not in best_dist2 or d < best_dist2[ray_i]:
-                            best_dist2[ray_i] = d
-                            best_loc2[ray_i] = locations2[local_i]
-                            best_tri2[ray_i] = int(index_tri2[local_i])
-                    for ray_i, loc in best_loc2.items():
                         orig_idx = local_idx[ray_i]
-                        projected[orig_idx] = loc
+                        projected[orig_idx] = locations2[local_i]
                         hit_mask[orig_idx] = True
                         try:
-                            face_normal = mesh_ref.face_normals[best_tri2[ray_i]]
+                            face_normal = mesh_ref.face_normals[int(index_tri2[local_i])]
                             face_norm_len = np.linalg.norm(face_normal)
                             if face_norm_len > 1e-9:
                                 normals[orig_idx] = face_normal / face_norm_len
@@ -2407,6 +2431,9 @@ class SurfaceModeTab(QWidget):
             return None
         if for_preview and self._projection_mesh_fast is not None:
             return self._projection_mesh_fast
+        if for_preview and self._display_mesh is not None:
+            self._projection_mesh_fast = self._display_mesh
+            return self._projection_mesh_fast
         if (not for_preview) and self._projection_mesh is not None:
             return self._projection_mesh
         try:
@@ -2416,7 +2443,7 @@ class SurfaceModeTab(QWidget):
         target_faces = 120000
         if for_preview:
             if face_count > 150000:
-                target_faces = min(50000, max(12000, int(face_count * 0.03)))
+                target_faces = min(25000, max(8000, int(face_count * 0.015)))
             else:
                 target_faces = min(50000, max(12000, int(max(1, face_count) * 0.20)))
         elif face_count > 150000:
@@ -2867,11 +2894,12 @@ class SurfaceModeTab(QWidget):
         mesh_ref = self._display_mesh if self._display_mesh is not None else self.mesh
         if self.plotter is None or mesh_ref is None:
             return
-        if self._axis_actor_name is not None:
+        for actor_name in self._axis_actor_names:
             try:
-                self.plotter.remove_actor(self._axis_actor_name, render=False)
+                self.plotter.remove_actor(actor_name, render=False)
             except Exception:
                 pass
+        self._axis_actor_names = []
         bounds = mesh_ref.bounds
         center = np.array([(bounds[0][0] + bounds[1][0]) / 2.0,
                            (bounds[0][1] + bounds[1][1]) / 2.0,
@@ -2883,7 +2911,7 @@ class SurfaceModeTab(QWidget):
         self.plotter.add_mesh(line_source, color='red', line_width=3, name='surface_axis_x')
         self.plotter.add_mesh(line_y, color='green', line_width=3, name='surface_axis_y')
         self.plotter.add_mesh(line_z, color='blue', line_width=3, name='surface_axis_z')
-        self._axis_actor_name = 'surface_axis_z'
+        self._axis_actor_names = ['surface_axis_x', 'surface_axis_y', 'surface_axis_z']
 
     def _add_result_preview(self, result_mesh):
         if self.plotter is None or result_mesh is None:

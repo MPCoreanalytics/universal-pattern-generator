@@ -90,7 +90,7 @@ class MainWindow(QMainWindow):
         self._on_mode_tab_changed(self.mode_tabs.currentIndex())
 
     def _clear_shared_status_overlays(self):
-        for actor_name in ("status_overlay", "surface_status_overlay"):
+        for actor_name in ("status_overlay", "surface_status_overlay", "surface_axis_x", "surface_axis_y", "surface_axis_z"):
             try:
                 self.plotter.remove_actor(actor_name, render=False)
             except Exception:

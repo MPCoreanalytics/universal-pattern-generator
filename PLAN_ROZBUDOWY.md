@@ -21,6 +21,10 @@ Repozytorium GitHub: https://github.com/MPCoreanalytics/universal-pattern-genera
 | 7 | Eksport STL/OBJ, testy końcowe obu trybw razem | ✅ Zrobione |
 | 8 | Zasięg wzorca (dół/góra/wysokość), uśrednianie normalnej w promieniu, auto-centrowanie bryły, audyt błędów (3 brakujące zależności + 2 błędy API trimesh naprawione), spójny przełącznik wireframe, reorganizacja sekcji Tab 2 do aktualnego układu kroków | ✅ Zrobione |
 | 9 | Obsługa surowych/dużych siatek ze skanu 3D w Tab 2: auto-wyrównanie osi przez prawdziwy oriented bounding box (działa nawet dla modeli "pod skosem"), rzutowanie promieniowe z osi obiektu zamiast samego `nearest.on_surface` (poprawnie podąża za lokalną średnicą, np. szyjka vs. brzuch butelki), zasięg wzorca liczony od faktycznej podstawy bryły (nie od globalnego zera), dedykowana cache'owana + naprawiona + wygładzona (Taubin) siatka do rzutowania promieni (unika zawieszenia UI na siatkach rzędu milionów trójkątów), uśrednianie ścieżki szyku (moving average + re-snap do powierzchni), poprawka zawieszenia przy wczytywaniu/pozycjonowaniu stempla (używał pełnej surowej siatki zamiast wersji projekcyjnej) | ✅ Zrobione |
+| 10 | Odciążenie UI Tab 2: projekcja i przygotowanie Boolean w workerze, cleanup aktorów osi, dalsza konsolidacja ścieżki obliczeń szyku | 🚧 W trakcie |
+| 11 | Projekcja Tab 2 z bezpiecznej odległości na zewnątrz do środka (pierwsze trafienie na zewnętrznej powłoce), dalsze skrócenie ścieżki ray casting na surowych skanach | 🚧 W trakcie |
+| 12 | Regresja na realnym skanie butelki i płaskim stemplu z Desktop: gładki podgląd szyku, cache projekcji, weryfikacja pełnego pipeline Tab 2 na dużych plikach | 🚧 W trakcie |
+| 13 | Ładowanie dużych skanów bez eager build osobnej siatki path przy starcie; projekcyjny cache budowany dopiero przy faktycznym podglądzie szyku | 🚧 W trakcie |
 
 Zmiana nazwy aplikacji na "Universal Pattern Generator" wykonana od razu (tytuł okna,
 README, launcher), niezależnie od numeru fazy.
