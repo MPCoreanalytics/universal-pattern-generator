@@ -11,6 +11,8 @@ from universal_pattern_generator import (
     estimate_local_surface_normals,
     prepare_mesh_for_surface_work,
     align_mesh_to_longest_extent,
+    smooth_path_points,
+    extract_external_surface_mesh,
 )
 
 
@@ -58,6 +60,24 @@ def test_prepare_mesh_for_surface_work_moves_mesh_to_origin_and_zero_base():
     assert abs((bounds[0][0] + bounds[1][0]) / 2.0) < 1e-9
     assert abs((bounds[0][1] + bounds[1][1]) / 2.0) < 1e-9
     assert abs(bounds[0][2]) < 1e-9
+
+
+def test_smooth_path_points_uses_configurable_window():
+    points = np.array([[0.0, 0.0], [1.0, 0.0], [3.0, 0.0], [4.0, 0.0]], dtype=float)
+    smoothed = smooth_path_points(points, window=3)
+    assert smoothed.shape == points.shape
+    assert np.isclose(smoothed[1, 0], 4.0 / 3.0, atol=1e-9)
+    assert np.isclose(smoothed[2, 0], 8.0 / 3.0, atol=1e-9)
+
+
+def test_extract_external_surface_mesh_prefers_outer_shell_components():
+    outer = trimesh.creation.box(extents=[10.0, 10.0, 10.0])
+    inner = trimesh.creation.box(extents=[3.0, 3.0, 3.0])
+    combined = trimesh.util.concatenate([outer, inner])
+    filtered = extract_external_surface_mesh(combined)
+    assert filtered is not None
+    extents = filtered.bounds[1] - filtered.bounds[0]
+    assert np.allclose(extents, np.array([10.0, 10.0, 10.0]), atol=1e-6)
 
 
 def test_align_mesh_to_longest_extent_handles_already_axis_aligned_box():

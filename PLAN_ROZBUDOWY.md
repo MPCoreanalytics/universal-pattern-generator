@@ -19,7 +19,7 @@ Repozytorium GitHub: https://github.com/MPCoreanalytics/universal-pattern-genera
 | 5 | Test na asymetrycznej bryle (wazon/lampa), dostrojenie wydajności | ✅ Zrobione (interaktywnie na prawdziwym skanie 3D butelki wina, ~9.9 mln trójkątów, poza automatycznymi testami jednostkowymi) |
 | 6 | Skalowanie, ostrzeżenie o minimalnym odstępie, JSON projektu + tryb | ✅ Zrobione |
 | 7 | Eksport STL/OBJ, testy końcowe obu trybw razem | ✅ Zrobione |
-| 8 | Zasięg wzorca (dół/góra/wysokość), uśrednianie normalnej w promieniu, auto-centrowanie bryły, audyt błędów (3 brakujące zależności + 2 błędy API trimesh naprawione), spójny przełącznik wireframe, reorganizacja sekcji Tab 2 do 6 kroków (1:1 ze stylem Tab 1) | ✅ Zrobione |
+| 8 | Zasięg wzorca (dół/góra/wysokość), uśrednianie normalnej w promieniu, auto-centrowanie bryły, audyt błędów (3 brakujące zależności + 2 błędy API trimesh naprawione), spójny przełącznik wireframe, reorganizacja sekcji Tab 2 do aktualnego układu kroków | ✅ Zrobione |
 | 9 | Obsługa surowych/dużych siatek ze skanu 3D w Tab 2: auto-wyrównanie osi przez prawdziwy oriented bounding box (działa nawet dla modeli "pod skosem"), rzutowanie promieniowe z osi obiektu zamiast samego `nearest.on_surface` (poprawnie podąża za lokalną średnicą, np. szyjka vs. brzuch butelki), zasięg wzorca liczony od faktycznej podstawy bryły (nie od globalnego zera), dedykowana cache'owana + naprawiona + wygładzona (Taubin) siatka do rzutowania promieni (unika zawieszenia UI na siatkach rzędu milionów trójkątów), uśrednianie ścieżki szyku (moving average + re-snap do powierzchni), poprawka zawieszenia przy wczytywaniu/pozycjonowaniu stempla (używał pełnej surowej siatki zamiast wersji projekcyjnej) | ✅ Zrobione |
 
 Zmiana nazwy aplikacji na "Universal Pattern Generator" wykonana od razu (tytuł okna,
@@ -79,7 +79,7 @@ zamiast pierwotnych 7 sekcji z V1:
 - Wczytaj mesh (STL/OBJ/PLY/STEP) — ten sam `trimesh.load` + `repair_mesh_for_boolean`.
 - Kierunek osi głównej: X / Y / Z (domyślnie Z) — determinuje, co dalej oznacza "z"
   we wszystkich wzorach.
-- **🔧 Znajdź oś** (przycisk): automatyczne wyrównanie — najdłuższy wymiar bryły
+- **🧭 Znajdź oś Z** (przycisk): automatyczne wyrównanie — najdłuższy wymiar bryły
   ustawiany jako oś Z, środek geometryczny obiektu przesuwany do (0,0,0). Używa
   prawdziwego oriented bounding box (`trimesh.bounds.oriented_bounds`), więc
   działa poprawnie nawet gdy surowy skan jest zapisany "pod skosem" względem
@@ -89,15 +89,22 @@ zamiast pierwotnych 7 sekcji z V1:
 - Krawędzie (wireframe) / przezroczystość / wyśrodkuj kamerę / podpowiedź nawigacji
   myszką — 1:1 jak w Tab 1 (sekcja "1. Rura").
 
-**2. Stempel**
+**2. Szyk na Powierzchni**
+- Parametry wzorca: promień bazowy, zakres (dół/góra/wysokość), skok, liczba rzędów,
+  stemple na rząd, kąt między rzędami, ostrzeżenie minimalnego odstępu.
+- Podgląd ścieżki szyku jako linie rzutowane na powierzchnię.
+
+**3. Stempel i Ustawienie Bazowe**
 - Wczytaj plik stempla, wyrównanie do lokalnej normalnej (ON/OFF).
 - **Uśrednianie kierunku normalnej** (promień w mm) — przeniesione tu z dawnej sekcji
   "Umieszczenie na powierzchni", bo to ustawienie orientacji stempla, nie szyku.
 - **Zagłębienie / odsunięcie od powierzchni (mm)** — dawny "offset względem normalnej",
   też przeniesiony tu z tego samego powodu.
+- **Skalowanie stempla**: włącz/wyłącz oraz skala min/max (przeniesione z dawnej,
+  osobnej sekcji skalowania).
 - Jeden slot na start (V1). Rozszerzenie do 2+ slotów później.
 
-**3. Szyk na Powierzchni** (scalenie dawnych sekcji 3 "Umieszczenie" + 4 "Gęstość")
+**2. Szyk na Powierzchni (szczegóły algorytmu i jakości)**
 - **Domyślna metoda: rzut promieniowy z osi obiektu.** Każdy punkt idealnej
   spirali generowanej wokół osi jest rzutowany na wspólny kąt/wysokość na
   osi, a następnie wysyłany jest promień na zewnątrz (`mesh.ray.intersects_location`,
@@ -130,18 +137,14 @@ zamiast pierwotnych 7 sekcji z V1:
   z powrotem do wygładzonej powierzchni, dając gładką linię zamiast
   poszarpanej ścieżki kopiującej każdy lokalny defekt siatki.
 
-**4. Skalowanie Stempla**
-- Włącz skalowanie (checkbox), skala minimalna, skala maksymalna (mnożnik).
-- Mapowanie liniowe względem realnego zakresu promienia rzutowanych punktów.
-
-**5. Operacje i Eksport**
+**4. Operacje i Eksport**
 - "Generuj Podgląd Szyku", "🔨 WYKONAJ OPERACJĘ BOOLEAN", "Eksportuj Wynik (STL / OBJ)"
   — nazwy ujednolicone z Tab 1.
 - Przełącznik wireframe ("Pokaż krawędzie siatki") działa spójnie: bryła źródłowa,
   podgląd stempli ("duchy") i wynik operacji Boolean używają tego samego ustawienia
   (`_refresh_mesh_preview` przerysowuje całą scenę na podstawie aktualnego stanu).
 
-**6. Projekt i Sesja** — wspólne z Tab 1 ("Zapisz/Wczytaj Projekt (JSON)").
+**5. Projekt i Sesja** — wspólne z Tab 1 ("Zapisz/Wczytaj Projekt (JSON)").
 
 ## 4. Jak to działa pod maską (algorytm Tab 2)
 
