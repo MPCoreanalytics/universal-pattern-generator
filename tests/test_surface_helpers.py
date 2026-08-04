@@ -110,6 +110,24 @@ def test_extract_external_surface_mesh_non_strict_returns_outer_shell_only():
     assert len(filtered.faces) < len(combined.faces)
 
 
+def test_extract_external_surface_mesh_skips_split_for_huge_meshes():
+    class HugeMesh:
+        def __init__(self):
+            self.faces = [None] * 500001
+            self.bounds = np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]], dtype=float)
+            self.split_called = False
+
+        def split(self, only_watertight=False):
+            self.split_called = True
+            raise AssertionError("split should not be called for huge meshes")
+
+    mesh = HugeMesh()
+    filtered = extract_external_surface_mesh(mesh, strict=False)
+
+    assert filtered is mesh
+    assert mesh.split_called is False
+
+
 def test_align_mesh_to_longest_extent_handles_already_axis_aligned_box():
     mesh = trimesh.creation.box(extents=[3.0, 3.0, 10.0])
     aligned = align_mesh_to_longest_extent(mesh)
@@ -130,3 +148,30 @@ def test_align_mesh_to_longest_extent_handles_diagonally_rotated_mesh():
     extents = aligned.bounds[1] - aligned.bounds[0]
     assert int(np.argmax(extents)) == 2
     assert np.isclose(extents[2], 10.0, atol=1e-3)
+
+
+def test_align_mesh_to_longest_extent_prefers_wider_bottom_than_top():
+    narrow_bottom = trimesh.creation.box(extents=[4.0, 4.0, 10.0])
+    narrow_bottom.apply_translation([0.0, 0.0, -5.0])
+    wide_top = trimesh.creation.box(extents=[8.0, 8.0, 10.0])
+    wide_top.apply_translation([0.0, 0.0, 5.0])
+    mesh = trimesh.util.concatenate([narrow_bottom, wide_top])
+
+    aligned = align_mesh_to_longest_extent(mesh)
+    verts = np.asarray(aligned.vertices, dtype=float)
+    z_vals = verts[:, 2]
+    z_min = float(np.min(z_vals))
+    z_max = float(np.max(z_vals))
+    band = (z_max - z_min) * 0.2
+
+    bottom_pts = verts[z_vals <= (z_min + band), :2]
+    top_pts = verts[z_vals >= (z_max - band), :2]
+
+    bottom_ctr = np.median(bottom_pts, axis=0)
+    top_ctr = np.median(top_pts, axis=0)
+    bottom_r = np.linalg.norm(bottom_pts - bottom_ctr, axis=1)
+    top_r = np.linalg.norm(top_pts - top_ctr, axis=1)
+
+    bottom_width = float(np.percentile(bottom_r, 70))
+    top_width = float(np.percentile(top_r, 70))
+    assert bottom_width >= top_width

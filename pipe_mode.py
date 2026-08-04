@@ -1288,7 +1288,7 @@ class PipeModeTab(QWidget):
         axes_colors = ['red', 'green', 'blue']
         for mesh, color, name in zip(axes_meshes, axes_colors, slot.axes_names):
             actor = self.plotter.add_mesh(
-                mesh, color=color, opacity=0.85,
+                mesh, color=color, opacity=0.5,
                 line_width=4, name=name
             )
             actor.user_matrix = np.eye(4)
@@ -1299,6 +1299,12 @@ class PipeModeTab(QWidget):
             interact_callback=lambda um, s=slot: self._on_widget_interact(s, um),
             release_callback=lambda um, s=slot: self._on_widget_release(s, um)
         )
+        if slot.widget is not None:
+            for act in getattr(slot.widget, '_arrows', []) + getattr(slot.widget, '_circles', []):
+                try:
+                    act.prop.opacity = 0.5
+                except Exception:
+                    pass
         self.active_widget_slot = slot
         self._center_camera_on_stamp(slot)
         slot.position_confirmed = False

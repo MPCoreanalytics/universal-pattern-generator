@@ -1,5 +1,10 @@
 @echo off
+setlocal EnableExtensions EnableDelayedExpansion
 title Universal Pattern Generator - Launcher
+
+:: Uwaga: aktywacja trybu najwyzszej wydajnosci wymaga praw administratora
+:: tylko wtedy, gdy plan trzeba bedzie dopiero utworzyc. Jesli plan juz istnieje,
+:: wystarczy zwykle przelaczenie na niego.
 
 :: Przejdz do katalogu, w ktorym znajduje sie ten plik .bat
 cd /d "%~dp0"
@@ -37,7 +42,36 @@ if errorlevel 1 (
 )
 echo [OK] pip jest dostepny.
 
-:: 3. Instalacja bibliotek (PELNY LOG I PASKI POSTEPU)
+:: 3. Tryb zasilania: Najwyzsza wydajnosc
+echo.
+echo Sprawdzam plan zasilania "Najwyzsza wydajnosc"...
+set "ULTIMATE_GUID="
+for /f "tokens=4" %%G in ('powercfg /list ^| findstr /i "Najwyzsza wydajnosc"') do set "ULTIMATE_GUID=%%G"
+if defined ULTIMATE_GUID (
+    echo [OK] Znalazlem plan: !ULTIMATE_GUID!
+    powercfg /setactive !ULTIMATE_GUID! >nul 2>&1
+    if errorlevel 1 (
+        echo [INFO] Nie udalo sie ustawic planu automatycznie. Uruchom ten .bat jako administrator lub ustaw plan recznie.
+    ) else (
+        echo [OK] Plan "Najwyzsza wydajnosc" zostal ustawiony.
+    )
+) else (
+    echo [INFO] Plan nie jest jeszcze dostepny. Probuje utworzyc kopie Ultimate Performance...
+    powercfg /duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 >nul 2>&1
+    for /f "tokens=4" %%G in ('powercfg /list ^| findstr /i "Najwyzsza wydajnosc"') do set "ULTIMATE_GUID=%%G"
+    if defined ULTIMATE_GUID (
+        powercfg /setactive !ULTIMATE_GUID! >nul 2>&1
+        if errorlevel 1 (
+            echo [INFO] Plan zostal utworzony, ale nie udalo sie go aktywowac automatycznie.
+        ) else (
+            echo [OK] Plan "Najwyzsza wydajnosc" zostal utworzony i aktywowany.
+        )
+    ) else (
+        echo [INFO] Nie udalo sie utworzyc planu automatycznie. Mozesz zrobic to recznie w powercfg.cpl.
+    )
+)
+
+:: 4. Instalacja bibliotek (PELNY LOG I PASKI POSTEPU)
 echo.
 echo Sprawdzam i instaluje wymagane biblioteki...
 for %%L in (PySide6 trimesh numpy pyvista pyvistaqt vtk rtree scipy manifold3d) do (
@@ -99,7 +133,7 @@ if errorlevel 1 (
     echo     [OK] fast_simplification juz jest
 )
 
-:: 4. Uruchomienie aplikacji
+:: 5. Uruchomienie aplikacji
 echo.
 echo ============================================================
 echo Uruchamiam aplikacje...
