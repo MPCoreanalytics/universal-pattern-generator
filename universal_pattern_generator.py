@@ -1016,11 +1016,16 @@ class SurfaceModeTab(QWidget):
         self.btn_activate_stamp_widget = QPushButton("✋ Aktywuj ręcznie")
         self.btn_activate_stamp_widget.setStyleSheet(self._button_style(DARK_ACCENT_GREEN))
         self.btn_activate_stamp_widget.clicked.connect(self.start_working_stamp_widget)
-        f_stamp.addRow(self.btn_activate_stamp_widget)
         self.btn_save_stamp_position = QPushButton("💾 Zapisz pozycję stempla")
         self.btn_save_stamp_position.setStyleSheet(self._button_style(DARK_ACCENT_BLUE))
         self.btn_save_stamp_position.clicked.connect(self.confirm_working_stamp_position)
-        f_stamp.addRow(self.btn_save_stamp_position)
+        _stamp_btn_row = QWidget()
+        _stamp_btn_layout = QHBoxLayout(_stamp_btn_row)
+        _stamp_btn_layout.setContentsMargins(0, 0, 0, 0)
+        _stamp_btn_layout.setSpacing(4)
+        _stamp_btn_layout.addWidget(self.btn_activate_stamp_widget)
+        _stamp_btn_layout.addWidget(self.btn_save_stamp_position)
+        f_stamp.addRow(_stamp_btn_row)
         self.spin_stamp_x = CustomDoubleSpinBox()
         self.spin_stamp_x.setRange(-100000.0, 100000.0)
         self.spin_stamp_x.setValue(0.0)
@@ -1087,7 +1092,7 @@ class SurfaceModeTab(QWidget):
         self.btn_load_stamp_settings.clicked.connect(self.load_stamp_settings_json)
         f_stamp.addRow(self.btn_load_stamp_settings)
         self.chk_scale = QCheckBox("Włącz skalowanie wg promienia")
-        self.chk_scale.setChecked(False)
+        self.chk_scale.setChecked(True)
         self.chk_scale.setStyleSheet(f"color: {DARK_TEXT};")
         f_stamp.addRow(self.chk_scale)
         self.spin_scale_min = CustomDoubleSpinBox()
@@ -1383,12 +1388,12 @@ class SurfaceModeTab(QWidget):
             #surface_step_progress_container {
                 background-color: #16202c;
                 border: 1px solid #2b394a;
-                border-radius: 8px;
-                padding: 4px 6px;
+                border-radius: 6px;
+                padding: 1px 4px;
             }
         """)
         h_layout = QHBoxLayout(self.step_progress_container)
-        h_layout.setContentsMargins(4, 4, 4, 4)
+        h_layout.setContentsMargins(2, 2, 2, 2)
         h_layout.setSpacing(2)
 
         self._step_labels = []
@@ -1404,7 +1409,7 @@ class SurfaceModeTab(QWidget):
 
         for idx, (title, section) in enumerate(steps_info):
             lbl = ClickableStepLabel(text=title, on_click=lambda s=section: self.open_section(s))
-            lbl.setStyleSheet("font-size: 11px; padding: 2px 2px;")
+            lbl.setStyleSheet("font-size: 10px; padding: 1px 2px;")
             self._step_labels.append(lbl)
             h_layout.addWidget(lbl)
 
@@ -1968,9 +1973,9 @@ class SurfaceModeTab(QWidget):
         self.spin_row_angle_offset.setValue(45.0)
         self.chk_min_spacing.setChecked(True)
         self.spin_min_spacing.setValue(5.0)
-        self.chk_scale.setChecked(False)
-        self.spin_scale_min.setValue(0.5)
-        self.spin_scale_max.setValue(1.5)
+        self.chk_scale.setChecked(True)
+        self.spin_scale_min.setValue(0.4)
+        self.spin_scale_max.setValue(1.0)
         self.combo_path_row.clear()
         self._selected_path_row_ids = []
         self.stamp_position_confirmed = False
@@ -1984,7 +1989,14 @@ class SurfaceModeTab(QWidget):
         self.lbl_mesh_path.setText("<i>Brak wczytanej bryły</i>")
         self.lbl_stamp_path.setText("<i>Brak wczytanego stempla</i>")
         self.lbl_project_path.setText("<i>Brak zapisanego projektu</i>")
+        self.spin_row_z_offset.setValue(6.0)
+        self.chk_invert_normal.setChecked(True)
+        self._is_busy = False
+        self._hide_busy_preview_indicator()
+        self.notification_banner.setVisible(False)
+        self._cancel_working_stamp_widget()
         self._refresh_mesh_preview()
+        self.open_section(self.sec_mesh)
         self.log("[Tab 2] Rozpoczęto nową sesję - ustawienia zostały zresetowane.")
         self.update_status()
 
@@ -2138,30 +2150,31 @@ class SurfaceModeTab(QWidget):
             recalc_btn.setStyleSheet(
                 f"""
                 QToolButton {{
-                    background-color: rgba(255, 255, 255, 235);
+                    background-color: rgba(36, 52, 71, 200);
                     color: {DARK_ACCENT_CYAN};
                     border: 2px solid {DARK_ACCENT_CYAN};
-                    border-radius: 20px;
+                    border-radius: 28px;
                     font-weight: bold;
-                    font-size: 20px;
-                    min-width: 40px;
-                    min-height: 40px;
-                    max-width: 40px;
-                    max-height: 40px;
-                    padding-bottom: 1px;
+                    font-size: 26px;
+                    min-width: 56px;
+                    min-height: 56px;
+                    max-width: 56px;
+                    max-height: 56px;
+                    padding-bottom: 2px;
                 }}
                 QToolButton:hover {{
-                    background-color: rgba(240, 253, 255, 245);
+                    background-color: rgba(36, 52, 71, 230);
                     border: 2px solid {self._lighter_color(DARK_ACCENT_CYAN)};
+                    color: {self._lighter_color(DARK_ACCENT_CYAN)};
                 }}
                 QToolButton:pressed {{
-                    background-color: rgba(224, 248, 255, 250);
+                    background-color: rgba(20, 35, 50, 240);
                     border: 2px solid {self._darker_color(DARK_ACCENT_CYAN)};
                 }}
                 QToolButton:disabled {{
-                    background-color: rgba(255, 255, 255, 155);
+                    background-color: rgba(20, 30, 42, 140);
                     color: {DARK_TEXT_DIM};
-                    border: 2px solid rgba(128, 140, 156, 120);
+                    border: 2px solid rgba(60, 80, 100, 120);
                 }}
                 """
             )
@@ -2177,30 +2190,31 @@ class SurfaceModeTab(QWidget):
             btn.setStyleSheet(
                 f"""
                 QToolButton {{
-                    background-color: rgba(255, 255, 255, 235);
+                    background-color: rgba(36, 52, 71, 200);
                     color: {DARK_ACCENT_PURPLE};
                     border: 2px solid {DARK_ACCENT_PURPLE};
-                    border-radius: 20px;
+                    border-radius: 28px;
                     font-weight: bold;
-                    font-size: 20px;
-                    min-width: 40px;
-                    min-height: 40px;
-                    max-width: 40px;
-                    max-height: 40px;
-                    padding-bottom: 1px;
+                    font-size: 26px;
+                    min-width: 56px;
+                    min-height: 56px;
+                    max-width: 56px;
+                    max-height: 56px;
+                    padding-bottom: 2px;
                 }}
                 QToolButton:hover {{
-                    background-color: rgba(249, 241, 255, 245);
+                    background-color: rgba(36, 52, 71, 230);
                     border: 2px solid {self._lighter_color(DARK_ACCENT_PURPLE)};
+                    color: {self._lighter_color(DARK_ACCENT_PURPLE)};
                 }}
                 QToolButton:pressed {{
-                    background-color: rgba(241, 230, 255, 250);
+                    background-color: rgba(20, 35, 50, 240);
                     border: 2px solid {self._darker_color(DARK_ACCENT_PURPLE)};
                 }}
                 QToolButton:disabled {{
-                    background-color: rgba(255, 255, 255, 155);
+                    background-color: rgba(20, 30, 42, 140);
                     color: {DARK_TEXT_DIM};
-                    border: 2px solid rgba(128, 140, 156, 120);
+                    border: 2px solid rgba(60, 80, 100, 120);
                 }}
                 """
             )
