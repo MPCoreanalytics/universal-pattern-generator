@@ -1,0 +1,19 @@
+{
+  "mode": "surface_stamp_settings",
+  "stamp": {
+    "stamp_path": "D:/MIREK/DRUKI 3D/Lampa Andrzeja MOLD/Groszek Wulkan do lampy 6/GROSZEK WULKAN FINAL 21 08 2026.stl",
+    "align_normal": true,
+    "invert_normal": true,
+    "normal_smoothing": 0.0,
+    "normal_offset": 0.0,
+    "path_row_index": 0,
+    "anchor_place": "top",
+    "position_confirmed": true,
+    "preview_x": -48.33,
+    "preview_y": -55.91,
+    "preview_z": 400.28,
+    "preview_rx": 79.35,
+    "preview_ry": 49.24,
+    "preview_rz": 116.36
+  }
+}
