@@ -30,6 +30,9 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, QThread, Signal
 
+from app_logger import get_logger
+_log = get_logger(__name__)
+
 # ----------------------------------------------------------------------
 # STALE
 # ----------------------------------------------------------------------
@@ -169,8 +172,8 @@ def repair_mesh_for_boolean(mesh):
         trimesh.repair.fix_winding(mesh)
         if not mesh.is_watertight:
             trimesh.repair.fill_holes(mesh)
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.warning("repair_mesh_for_boolean: wyjątek podczas naprawy siatki: %s", exc)
     return mesh
 
 def get_stamp_extents(stamp_mesh):
@@ -366,7 +369,7 @@ def process_segments_parallel(pipe_segments, stamp_mesh, transforms, segment_sta
                 results[idx] = future.result()
             except Exception as e:
                 msg = f"Blad segmentu {idx}: {e}"
-                print(msg)
+                _log.error("process_segments_parallel: %s", msg, exc_info=True)
                 if stats is not None:
                     if stats_lock is not None:
                         with stats_lock:
@@ -397,7 +400,7 @@ def combine_segments(segments):
             trimesh.repair.fix_normals(combined)
             return combined
     except Exception as e:
-        print(f"Blad przy laczeniu segmentow (union): {e}")
+        _log.error("combine_segments: błąd union segmentów: %s", e, exc_info=True)
 
     # Awaryjny fallback, jesli silnik zawiedzie
     fallback = trimesh.util.concatenate(valid)

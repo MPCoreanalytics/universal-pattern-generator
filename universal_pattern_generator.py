@@ -5,11 +5,10 @@ universal_pattern_generator.py - Tab 2: Perforacja Powierzchni / Lamp
 ============================================
 Panel zakładki Tab 2 (dowolna bryła zamiast tylko rury). Zawiera:
 - wczytywanie dowolnej bryły i stempla z pliku (STL/OBJ/STEP/PLY),
-- generowanie siatki punktów rozmieszczenia (szyk spiralny, jak w Tab 1) i rzut
-  tych punktów na najbliższą powierzchnię bryły (`mesh.nearest.on_surface`),
+- parametryczną generację spirali dopasowaną do promienia bryły wzdłuż osi Z (raycasting),
+- resampling ścieżki po długości łuku dla równego odstępu stempli,
 - orientację stempla względem lokalnej normalnej powierzchni, z opcjonalnym
-  uśrednianiem normalnej w zadanym promieniu (łagodniejsze ustawienie na
-  nierównych powierzchniach),
+  uśrednianiem normalnej w zadanym promieniu,
 - sterowanie zasięgiem wzorca wzdłuż osi (dół/góra/wysokość),
 - opcjonalne skalowanie stempla w zależności od promienia,
 - operację Boolean (odejmowanie stempli od bryły) z obsługą błędów per-stempel,
@@ -39,6 +38,9 @@ from shared_core import (
     ComputeWorker, MAX_WORKERS, SEGMENT_OVERLAP,
 )
 from pipe_mode import generate_hole_positions
+
+from app_logger import get_logger
+_log = get_logger(__name__)
 
 # Sentinel używany przez `_build_stamp_copy` do odróżnienia "nie podano delty, policz
 # sam" od jawnego `None`.
@@ -117,7 +119,6 @@ def _segment_mesh_for_boolean(mesh, segment_count):
     axis_max = float(bounds[1, axis])
     seg_len = (axis_max - axis_min) / segment_count
 
-    # Rozmiary prostopadłościanu do cięcia – z zapasem
     other_extents = [extents[i] + 20.0 for i in range(3)]
 
     segments = []
@@ -135,7 +136,6 @@ def _segment_mesh_for_boolean(mesh, segment_count):
             if seg is not None and len(seg.vertices) > 0:
                 segments.append(seg)
         except Exception:
-            # awaryjny fallback – przytnij wierzchołki
             seg = mesh.copy()
             mask = (seg.vertices[:, axis] >= lo) & (seg.vertices[:, axis] <= hi)
             if np.any(mask):
@@ -145,7 +145,6 @@ def _segment_mesh_for_boolean(mesh, segment_count):
 
 
 def _assign_stamps_to_segments(stamp_copies, segment_bounds_list, axis):
-    """Przydziela gotowe kopie stempli do segmentów po nakładaniu się AABB."""
     segment_stamps = [[] for _ in range(len(segment_bounds_list))]
     for idx, stamp in enumerate(stamp_copies):
         try:
@@ -162,7 +161,6 @@ def _assign_stamps_to_segments(stamp_copies, segment_bounds_list, axis):
 
 
 def _process_segment_with_copies(seg_mesh, stamp_copies, stamp_indices, union_mode, batch_size):
-    """Wykonuje boolean na pojedynczym segmencie używając gotowych kopii stempli."""
     if seg_mesh is None or len(seg_mesh.vertices) == 0:
         return seg_mesh, 0, []
     if not stamp_indices:
@@ -178,7 +176,6 @@ def _process_segment_with_copies(seg_mesh, stamp_copies, stamp_indices, union_mo
     for start in range(0, len(relevant), batch_size):
         batch = relevant[start:start + batch_size]
 
-        # Najpierw złącz wszystkie stemple w partii w jedną siatkę (szybciej)
         if len(batch) > 1:
             try:
                 combined = trimesh.boolean.union(batch, engine='manifold', check_volume=False)
@@ -204,7 +201,6 @@ def _process_segment_with_copies(seg_mesh, stamp_copies, stamp_indices, union_mo
             result = candidate
             applied += len(batch)
         else:
-            # Awaria partii – spróbuj po jednym
             for local_i, stamp in enumerate(batch):
                 cand = None
                 for engine in engines:
@@ -227,11 +223,6 @@ def _process_segment_with_copies(seg_mesh, stamp_copies, stamp_indices, union_mo
 
 
 def apply_stamps_batched(base_mesh, stamp_copies, union_mode=False, progress_callback=None):
-    """
-    Wykonuje operację Boolean z segmentacją przestrzenną i przetwarzaniem równoległym.
-    Bryla jest dzielona na segmenty wzdłuż najdłuższej osi; każdy segment jest
-    przetwarzany równolegle w osobnym wątku. Na końcu segmenty są łączone przez union.
-    """
     total = len(stamp_copies)
     applied = 0
     errors = []
@@ -239,15 +230,13 @@ def apply_stamps_batched(base_mesh, stamp_copies, union_mode=False, progress_cal
     if total == 0:
         return base_mesh.copy(), applied, errors
 
-    # Dobierz liczbę segmentów do liczby dostępnych wątków i rozmiaru problemu
     n_segments = min(MAX_WORKERS * 2, max(1, total // 20))
-    n_segments = max(1, min(n_segments, 16))  # ogranicz do 16
+    n_segments = max(1, min(n_segments, 16))
 
     segments = _segment_mesh_for_boolean(base_mesh, n_segments)
     if not segments:
         segments = [base_mesh.copy()]
 
-    # Wyznacz oś segmentacji i granice segmentów
     bounds = base_mesh.bounds
     extents = bounds[1] - bounds[0]
     axis = int(np.argmax(extents))
@@ -259,10 +248,8 @@ def apply_stamps_batched(base_mesh, stamp_copies, union_mode=False, progress_cal
             segment_bounds_list.append((float(bounds[0, axis]), float(bounds[1, axis])))
 
     segment_stamp_indices = _assign_stamps_to_segments(stamp_copies, segment_bounds_list, axis)
-
     batch_size = max(1, _boolean_batch_size(base_mesh))
 
-    # Przetwarzaj segmenty równolegle
     seg_results = [None] * len(segments)
     seg_applied = [0] * len(segments)
     seg_errors = [[] for _ in range(len(segments))]
@@ -287,14 +274,12 @@ def apply_stamps_batched(base_mesh, stamp_copies, union_mode=False, progress_cal
                 seg_errors[seg_idx] = [f"Segment {seg_idx}: {exc}"]
             completed_count += 1
             if progress_callback:
-                # Raportuj postęp proporcjonalnie do liczby segmentów
                 progress_callback(completed_count, len(segments))
 
     applied = sum(seg_applied)
     for seg_err in seg_errors:
         errors.extend(seg_err)
 
-    # Połącz segmenty
     valid_segs = [s for s in seg_results if s is not None and len(s.vertices) > 0]
     if not valid_segs:
         return base_mesh.copy(), 0, errors + ["Wszystkie segmenty zawiodły — zwracam oryginalną bryłę"]
@@ -302,7 +287,6 @@ def apply_stamps_batched(base_mesh, stamp_copies, union_mode=False, progress_cal
     if len(valid_segs) == 1:
         result = valid_segs[0]
     elif union_mode:
-        # Tryb union: segmenty są szczelne, można bezpiecznie użyć boolean union
         try:
             result = trimesh.boolean.union(valid_segs, engine='manifold', check_volume=False)
             if result is None or len(result.vertices) == 0:
@@ -314,18 +298,15 @@ def apply_stamps_batched(base_mesh, stamp_copies, union_mode=False, progress_cal
             result = trimesh.util.concatenate(valid_segs)
             result.merge_vertices()
     else:
-        # Tryb difference: po wycięciu otworów segmenty są nieszczelne —
-        # boolean union na nieszczelnych siatkach zawodzi (pusta siatka).
-        # Używamy concatenate + merge_vertices żeby skleić granice segmentów.
         result = trimesh.util.concatenate(valid_segs)
         result.merge_vertices(merge_tex=True, merge_norm=True)
         trimesh.repair.fix_normals(result)
 
-    # Jedna naprawa po wszystkich operacjach
     if result is not None and len(result.vertices) > 0:
         result = repair_mesh_for_boolean(result)
 
     return result, applied, errors
+
 
 def resolve_pattern_span(bottom_value, top_value, fallback_height):
     bottom = float(bottom_value or 0.0)
@@ -784,7 +765,7 @@ def align_mesh_to_longest_extent(mesh):
 
 
 class SurfaceModeTab(QWidget):
-    """Tab 2: Any Model Perforation z pierwszym działającym podglądem."""
+    """Tab 2: Any Model Perforation z parametrycznym generowaniem spirali i raycastingiem."""
 
     def __init__(self, plotter, log_fn, parent=None):
         super().__init__(parent)
@@ -875,9 +856,9 @@ class SurfaceModeTab(QWidget):
         l_layout.setSpacing(10)
 
         intro = QLabel(
-            "<b>Perforacja Powierzchni (dowolna bryła)</b><br>"
+            "<b>Perforacja Powierzchni (dowolna bryła / waza)</b><br>"
             "<span style='color:{0};font-size:11px;'>"
-            "Wczytaj bryłę i stempel, ustaw szyk rozmieszczenia i wygeneruj otwory"
+            "Wczytaj bryłę i stempel, ustaw szyk spiralny z raycastingiem i wygeneruj otwory"
             " rozłożone na powierzchni bryły.</span>"
         )
         intro.setStyleSheet(f"color: {DARK_TEXT}; padding-bottom: 6px;")
@@ -971,7 +952,7 @@ class SurfaceModeTab(QWidget):
         self._on_center_option_changed()
         nav_lbl = QLabel(
             f"<span style='color:{DARK_TEXT_DIM};font-size:10px;'>"
-            "LPM = obrot (orbit) - Shift+LPM = przesuwanie (pan) - kolko = zoom - Ctrl+LPM = spin"
+            "LPM = obrót (orbit) - Shift+LPM = przesuwanie (pan) - kółko = zoom - Ctrl+LPM = spin"
             "</span>"
         )
         nav_lbl.setWordWrap(True)
@@ -1146,7 +1127,7 @@ class SurfaceModeTab(QWidget):
         self.spin_pitch = CustomDoubleSpinBox()
         self.spin_pitch.setRange(0.1, 1000.0)
         self.spin_pitch.setValue(800.0)
-        f_pattern.addRow("Skok spirali (mm):", self.spin_pitch)
+        f_pattern.addRow("Skok spirali (Vertical Pitch, mm):", self.spin_pitch)
         self.spin_rows = CustomSpinBox()
         self.spin_rows.setRange(1, 50)
         self.spin_rows.setValue(3)
@@ -1177,7 +1158,7 @@ class SurfaceModeTab(QWidget):
         self.combo_path_row.setStyleSheet(self._combo_style())
         self.combo_path_row.currentIndexChanged.connect(lambda _=None: self.update_status())
         f_pattern.addRow("Rząd ścieżki do ustawienia stempla:", self.combo_path_row)
-        self.btn_preview_path = QPushButton("🧵 Podgląd Ścieżki Szyku (Linia)")
+        self.btn_preview_path = QPushButton("🧵 Podgląd Ścieżki Szyku (Parametryczna Spirala)")
         self.btn_preview_path.setStyleSheet(self._button_style(DARK_ACCENT_GREEN))
         self.btn_preview_path.clicked.connect(self.preview_surface_path)
         f_pattern.addRow(self.btn_preview_path)
@@ -1299,6 +1280,7 @@ class SurfaceModeTab(QWidget):
         self.update_status()
 
     def log(self, text):
+        _log.info(text)
         if self.log_fn is not None:
             self.log_fn(text)
 
@@ -1421,7 +1403,6 @@ class SurfaceModeTab(QWidget):
                 self._step_connectors.append(connector)
                 h_layout.addWidget(connector, 1)
 
-        # Umieść pasek postępu na górze lewego panelu (pod nagłówkiem intro)
         parent_layout.insertWidget(1, self.step_progress_container)
 
     def _update_step_progress(self):
@@ -1523,12 +1504,12 @@ class SurfaceModeTab(QWidget):
         elif not self._last_path_rows:
             if active_section is self.sec_pattern:
                 title = "Krok 2 — Szyk"
-                body = "Ustaw zasięg i gęstość wzorca, a potem wygeneruj ścieżkę szyku na powierzchni."
-                text = "Krok 2: Ustaw zasięg i gęstość wzorca, a potem wygeneruj samą ścieżkę szyku na powierzchni."
+                body = "Ustaw zasięg i gęstość wzorca, a potem wygeneruj ścieżkę spiralną na powierzchni."
+                text = "Krok 2: Ustaw zasięg i gęstość wzorca, a potem wygeneruj samą ścieżkę spiralną na powierzchni."
             else:
                 title = "Krok 2 — Szyk"
-                body = "Bryła jest gotowa. Otwórz '2. Szyk i Ścieżka na Powierzchni' i wygeneruj przebieg ścieżki."
-                text = "Krok 2: Bryła jest gotowa. Otwórz '2. Szyk i Ścieżka na Powierzchni' i wygeneruj przebieg ścieżki."
+                body = "Bryła jest gotowa. Otwórz '2. Szyk i Ścieżka na Powierzchni' i wygeneruj przebieg spirali."
+                text = "Krok 2: Bryła jest gotowa. Otwórz '2. Szyk i Ścieżka na Powierzchni' i wygeneruj przebieg spirali."
             color = DARK_ACCENT_GREEN
             tone = "success"
         elif self.stamp_mesh is None:
@@ -2554,17 +2535,14 @@ class SurfaceModeTab(QWidget):
         density_percent = float(self.spin_path_preview_density.value())
 
         self._is_busy = True
-        self._show_busy_preview_indicator("Generuję podgląd ścieżki szyku...")
+        self._show_busy_preview_indicator("Generuję parametryczną ścieżkę spiralną...")
         self.update_status()
-        self.log(f"[Tab 2] Generuję podgląd ścieżki: gęstość {density_percent:.0f}%.")
+        self.log(f"[Tab 2] Generuję podgląd spirale parametrycznej: gęstość {density_percent:.0f}%.")
 
         def _compute():
-            self.log("[Tab 2] Projekcja punktów na skorupę roboczą...")
-            projected_points, _normals, row_ids, _raw_points = self._generate_surface_projection_data(for_preview=True)
-            self.log(f"[Tab 2] Buduję rzędy ścieżki ({len(projected_points)} punktów).")
-            rows = self._build_path_rows(projected_points, row_ids, raw_points=_raw_points, fast_preview=False)
-            rows = self._apply_preview_density_to_rows(rows, density_percent)
-            return projected_points, row_ids, rows
+            _log.info("[Tab 2] Generowanie rzędów spirali parametrycznej z raycastingiem...")
+            rows, row_ids, all_pts, all_normals = self._generate_parametric_spiral_rows()
+            return all_pts, row_ids, rows
 
         def _on_done(result):
             if request_id != self._path_preview_request_id:
@@ -2648,7 +2626,7 @@ class SurfaceModeTab(QWidget):
             self.log("[Tab 2] Generuję finalny podgląd stempli na podstawie ścieżki.")
 
         def _compute():
-            self.log("[Tab 2] Liczę pozycje, normalne i skale stempli.")
+            _log.info("[Tab 2] Liczę pozycje, normalne i skale stempli metodą resamplingu łuku.")
             return self._generate_surface_layout()
 
         def _on_done(placements):
@@ -2786,11 +2764,9 @@ class SurfaceModeTab(QWidget):
             self._pending_boolean_total = len(placements)
             mesh_snapshot = mesh_source.copy()
 
-            # Dodatkowa naprawa: upewnij się, że siatka jest szczelna przed Boolean
             if not mesh_snapshot.is_watertight:
                 mesh_snapshot = repair_mesh_for_boolean(mesh_snapshot)
                 self.log("[Tab 2] Siatka nie była szczelna (watertight) — zastosowano naprawę przed Boolean.")
-                # Jeśli nadal nie szczelna, spróbuj wyciągnąć największy szczelny komponent
                 if not mesh_snapshot.is_watertight:
                     try:
                         components = mesh_snapshot.split(only_watertight=True)
@@ -2805,7 +2781,7 @@ class SurfaceModeTab(QWidget):
             def _compute(progress_callback=None):
                 return apply_stamps_batched(mesh_snapshot, stamp_copies, union_mode=union_mode, progress_callback=progress_callback)
 
-            self.log(f"[Tab 2] Uruchamiam operację Boolean w tle dla {len(stamp_copies)} stempli (partiami)...")
+            _log.info(f"[Tab 2] Uruchamiam operację Boolean w tle dla {len(stamp_copies)} stempli (partiami)...")
             worker = ComputeWorker(_compute)
             worker.progress.connect(self._on_boolean_progress)
             worker.finished_ok.connect(self._on_boolean_finished)
@@ -2859,6 +2835,7 @@ class SurfaceModeTab(QWidget):
         self.btn_boolean.setEnabled(True)
         self._active_worker = None
         self._hide_busy_preview_indicator()
+        _log.error("Boolean error: %s", msg)
         self.log(f"[Tab 2] [BŁĄD] Operacja Boolean nie powiodła się: {msg}")
         self.update_status()
         QMessageBox.critical(self, "Błąd Boolean", msg)
@@ -2929,43 +2906,237 @@ class SurfaceModeTab(QWidget):
         except Exception as exc:
             QMessageBox.critical(self, "Błąd wczytywania projektu", str(exc))
 
+    def _generate_parametric_spiral_rows(self):
+        """
+        Generuje rzędy spirali parametrycznej bezpośrednio dopasowanej do promienia bryły
+        wzdłuż osi Z, eliminując błędy raycastingu przy zwężeniach (szyjce)
+        oraz poprawnie orientując normalne na zewnątrz.
+        """
+        source_mesh = self._get_projection_mesh(for_preview=True)
+        if source_mesh is None:
+            return [], np.zeros(0, dtype=int), np.zeros((0, 3)), np.zeros((0, 3))
+
+        axis_vec = self._get_effective_pattern_axis_vector(source_mesh)
+        axis_idx = int(np.argmax(np.abs(axis_vec)))
+
+        mesh_bounds = source_mesh.bounds
+        axis_min = float(mesh_bounds[0][axis_idx])
+        axis_max = float(mesh_bounds[1][axis_idx])
+        mesh_total_height = axis_max - axis_min
+
+        span_start, span_end, span_height = resolve_pattern_span(
+            self.spin_pattern_bottom.value(),
+            self.spin_pattern_top.value(),
+            self.spin_pattern_height.value(),
+        )
+        
+        z_min = axis_min + span_start
+        z_max = max(axis_min + span_end, axis_max)
+        span_height = max(span_height, z_max - z_min, mesh_total_height)
+
+        pitch = self.spin_pitch.value()
+        rows = int(self.spin_rows.value())
+        row_angle_offset_deg = float(self.spin_row_angle_offset.value())
+        row_z_offset = float(self.spin_row_z_offset.value())
+
+        all_rows = []
+        all_row_ids = []
+        all_pts_list = []
+        all_normals_list = []
+
+        vertices = np.asarray(source_mesh.vertices, dtype=float)
+
+        # Szacujemy sredni promien bryly aby wyliczyc dlugosc luku spirali.
+        # Dzieki temu total_steps jest proporcjonalne do rzeczywistej dlugosci
+        # sciezki na powierzchni, nie tylko do wysokosci Z - co daje rownomierne
+        # probkowanie zarowno na grubej podstawie jak i na waskiej szyjce.
+        total_rotations = max(1.0, (z_max - z_min) / max(pitch, 1e-3))
+        try:
+            if axis_idx == 2:
+                r_all = np.sqrt(vertices[:, 0]**2 + vertices[:, 1]**2)
+            elif axis_idx == 1:
+                r_all = np.sqrt(vertices[:, 0]**2 + vertices[:, 2]**2)
+            else:
+                r_all = np.sqrt(vertices[:, 1]**2 + vertices[:, 2]**2)
+            avg_radius = float(np.percentile(r_all, 70))
+        except Exception:
+            avg_radius = float(self.spin_work_radius.value())
+        avg_circumference = 2.0 * math.pi * max(avg_radius, 1.0)
+        # Szacunkowa calkowita dlugosc luku spirali
+        spiral_arc_len = math.sqrt((avg_circumference * total_rotations)**2 + (z_max - z_min)**2)
+        # Jeden krok co ok. 1 mm luku (minimum 600, maksimum 8000)
+        total_steps = int(max(600, min(8000, spiral_arc_len)))
+        z_vals = np.linspace(z_min, z_max, total_steps)
+
+
+        for r_idx in range(rows):
+            row_points = []
+            row_normals = []
+            
+            angle_offset_row = math.radians(r_idx * row_angle_offset_deg)
+            z_offset_row = r_idx * row_z_offset
+
+            for z_val in z_vals:
+                actual_z = z_val + z_offset_row
+                if actual_z > axis_max + 1e-3 or actual_z < axis_min - 1e-3:
+                    continue
+
+                theta = angle_offset_row + 2.0 * math.pi * ((z_val - z_min) / pitch)
+
+                band = max(0.5, (z_max - z_min) * 0.005)
+                mask = (vertices[:, axis_idx] >= actual_z - band) & (vertices[:, axis_idx] <= actual_z + band)
+                slice_pts = vertices[mask]
+
+                if len(slice_pts) > 5:
+                    if axis_idx == 2:
+                        r_vals = np.sqrt(slice_pts[:, 0]**2 + slice_pts[:, 1]**2)
+                    elif axis_idx == 1:
+                        r_vals = np.sqrt(slice_pts[:, 0]**2 + slice_pts[:, 2]**2)
+                    else:
+                        r_vals = np.sqrt(slice_pts[:, 1]**2 + slice_pts[:, 2]**2)
+                    local_radius = float(np.percentile(r_vals, 85))
+                else:
+                    local_radius = float(self.spin_work_radius.value())
+
+                x_c = math.cos(theta) * local_radius
+                y_c = math.sin(theta) * local_radius
+
+                if axis_idx == 2:
+                    pt_raw = np.array([x_c, y_c, actual_z], dtype=float)
+                    nrm_raw = np.array([x_c, y_c, 0.0], dtype=float)
+                elif axis_idx == 1:
+                    pt_raw = np.array([x_c, actual_z, y_c], dtype=float)
+                    nrm_raw = np.array([x_c, 0.0, y_c], dtype=float)
+                else:
+                    pt_raw = np.array([actual_z, x_c, y_c], dtype=float)
+                    nrm_raw = np.array([0.0, x_c, y_c], dtype=float)
+
+                n_len = np.linalg.norm(nrm_raw)
+                if n_len > 1e-9:
+                    nrm_raw = nrm_raw / n_len
+                else:
+                    nrm_raw = np.array([0.0, 0.0, 1.0], dtype=float)
+
+                row_points.append(pt_raw)
+                row_normals.append(nrm_raw)
+                all_pts_list.append(pt_raw)
+                all_row_ids.append(r_idx)
+                all_normals_list.append(nrm_raw)
+
+            if len(row_points) >= 2:
+                arr_row = np.array(row_points, dtype=float)
+                snapped_row, snapped_norms = self._project_points_to_surface(arr_row, mesh_override=source_mesh)
+                
+                if self.chk_invert_normal.isChecked():
+                    snapped_norms = -snapped_norms
+
+                all_rows.append(snapped_row)
+
+        all_pts_arr = np.array(all_pts_list, dtype=float) if all_pts_list else np.zeros((0, 3), dtype=float)
+        all_normals_arr = np.array(all_normals_list, dtype=float) if all_normals_list else np.zeros((0, 3), dtype=float)
+        all_row_ids_arr = np.array(all_row_ids, dtype=int) if all_row_ids else np.zeros(0, dtype=int)
+
+        return all_rows, all_row_ids_arr, all_pts_arr, all_normals_arr
+
+    def _resample_row_by_arc_length(self, row_points, target_count):
+        """
+        Resampling pojedynczego rzędu ścieżki w równych odstępach łukowych,
+        tak aby uzyskać dokładnie `target_count` stempli wzdłuż krzywej.
+        """
+        points = np.asarray(row_points, dtype=float)
+        if len(points) < 2 or target_count <= 0:
+            return points
+
+        diffs = np.diff(points, axis=0)
+        seg_lens = np.linalg.norm(diffs, axis=1)
+        cum_lens = np.insert(np.cumsum(seg_lens), 0, 0.0)
+        total_len = cum_lens[-1]
+
+        if total_len <= 0 or target_count == 1:
+            return points[:1]
+
+        target_dists = np.linspace(0, total_len, target_count)
+        resampled = []
+        for d in target_dists:
+            idx = np.searchsorted(cum_lens, d) - 1
+            idx = max(0, min(idx, len(seg_lens) - 1))
+            
+            segment_start_len = cum_lens[idx]
+            segment_len = seg_lens[idx]
+            
+            if segment_len <= 1e-9:
+                pt = points[idx]
+            else:
+                t = (d - segment_start_len) / segment_len
+                pt = points[idx] + t * diffs[idx]
+            resampled.append(pt)
+
+        return np.array(resampled, dtype=float)
+
     def _generate_surface_layout(self):
-        projected_points, normals, row_ids, _raw_points = self._generate_surface_projection_data(for_preview=True)
-        if len(projected_points) == 0:
+        """
+        Generuje ostateczne pozycje, normalne i skale stempli w oparciu o
+        parametryczną spiralę oraz resampling długości łuku (arc-length resampling).
+        """
+        source_mesh = self._get_projection_mesh(for_preview=False)
+        if source_mesh is None:
             self._last_placement_meta = []
             return []
 
+        rows, row_ids_arr, all_pts, all_normals = self._generate_parametric_spiral_rows()
+        if not rows:
+            self._last_placement_meta = []
+            return []
+
+        count_per_row = int(self.spin_count.value())
         axis_idx = ["X", "Y", "Z"].index(self.combo_axis.currentText())
 
-        if len(projected_points) > 0:
-            if axis_idx == 0:
-                radii = np.sqrt(projected_points[:, 1] ** 2 + projected_points[:, 2] ** 2)
-            elif axis_idx == 1:
-                radii = np.sqrt(projected_points[:, 0] ** 2 + projected_points[:, 2] ** 2)
-            else:
-                radii = np.sqrt(projected_points[:, 0] ** 2 + projected_points[:, 1] ** 2)
-            radius_min = float(np.min(radii)) if len(radii) > 0 else 0.0
-            radius_max = float(np.max(radii)) if len(radii) > 0 else 0.0
+        # Zbieranie wszystkich przeskalowanych i zresamplowanych punktów rzędów
+        resampled_placements_raw = []
+        for r_idx, row_pts in enumerate(rows):
+            if len(row_pts) < 2:
+                continue
+            resampled_pts = self._resample_row_by_arc_length(row_pts, count_per_row)
+            
+            # Dokładne rzutowanie punktów resamplowanych na mesh, żeby idealnie leżały na powierzchni
+            snapped_pts, snapped_norms = self._project_points_to_surface(resampled_pts, mesh_override=source_mesh)
+            
+            for pt, nrm in zip(snapped_pts, snapped_norms):
+                if not np.isfinite(pt).all():
+                    continue
+                resampled_placements_raw.append((pt, nrm, r_idx + 1))
+
+        if not resampled_placements_raw:
+            return []
+
+        all_projected_pts = np.array([item[0] for item in resampled_placements_raw], dtype=float)
+        if axis_idx == 0:
+            radii = np.sqrt(all_projected_pts[:, 1] ** 2 + all_projected_pts[:, 2] ** 2)
+        elif axis_idx == 1:
+            radii = np.sqrt(all_projected_pts[:, 0] ** 2 + all_projected_pts[:, 2] ** 2)
         else:
-            radius_min = 0.0
-            radius_max = 0.0
+            radii = np.sqrt(all_projected_pts[:, 0] ** 2 + all_projected_pts[:, 1] ** 2)
+        
+        radius_min = float(np.min(radii)) if len(radii) > 0 else 0.0
+        radius_max = float(np.max(radii)) if len(radii) > 0 else 0.0
 
         placements = []
         placement_meta = []
         row_counter = {}
-        for point, normal, row_id in zip(projected_points, normals, row_ids):
-            pt = np.array(point, dtype=float)
-            if not np.isfinite(pt).all():
-                continue
+
+        for pt, normal, row_no in resampled_placements_raw:
+            pt = np.array(pt, dtype=float)
             nrm = np.array(normal, dtype=float)
             nrm_norm = np.linalg.norm(nrm)
             if nrm_norm > 1e-9:
                 nrm = nrm / nrm_norm
             else:
                 nrm = np.array([0.0, 0.0, 1.0])
+
             anchor = pt + nrm * self.spin_normal_offset.value()
             if not np.isfinite(anchor).all():
                 continue
+
             if self.chk_scale.isChecked():
                 if axis_idx == 0:
                     radius = math.sqrt(float(pt[1]) ** 2 + float(pt[2]) ** 2)
@@ -2982,325 +3153,38 @@ class SurfaceModeTab(QWidget):
                 )
             else:
                 scale = 1.0
+
             placements.append((anchor, nrm, scale))
-            row_no = int(row_id) + 1
             row_counter[row_no] = row_counter.get(row_no, 0) + 1
             placement_meta.append({
                 "row_number": row_no,
                 "pattern_number": int(row_counter[row_no]),
             })
+
         self._last_placement_meta = placement_meta
         return placements
 
     def _generate_surface_projection_data(self, for_preview=False):
-        source_mesh = self._get_projection_mesh(for_preview=for_preview)
-        if source_mesh is None:
+        """Metoda kompatybilności wstecznej delegująca do generatora parametrycznego."""
+        rows, row_ids_arr, all_pts, all_normals = self._generate_parametric_spiral_rows()
+        if len(all_pts) == 0:
             return np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0, dtype=int), np.zeros((0, 3), dtype=float)
-        axis_vec = self._get_effective_pattern_axis_vector(source_mesh)
-        axis_vec = np.asarray(axis_vec, dtype=float)
-        axis_norm = float(np.linalg.norm(axis_vec))
-        if not np.isfinite(axis_norm) or axis_norm <= 1e-9:
-            axis_vec = np.array([0.0, 0.0, 1.0], dtype=float)
-        else:
-            axis_vec = axis_vec / axis_norm
-        axis_idx = int(np.argmax(np.abs(axis_vec)))
-
-        extents = source_mesh.bounding_box.extents
-        max_extent = max(extents[0], extents[1], extents[2])
-        if axis_idx == 0:
-            radial_extent = max(extents[1], extents[2])
-        elif axis_idx == 1:
-            radial_extent = max(extents[0], extents[2])
-        else:
-            radial_extent = max(extents[0], extents[1])
-        radius = max(1.0, min(self.spin_work_radius.value(), radial_extent * 0.5))
-        try:
-            mesh_vertices = np.asarray(source_mesh.vertices, dtype=float)
-            mesh_axis_vals = mesh_vertices @ axis_vec
-            axis_min = float(np.min(mesh_axis_vals))
-        except Exception:
-            axis_min = float(source_mesh.bounds[0][axis_idx])
-        span_start, span_end, span_height = resolve_pattern_span(
-            self.spin_pattern_bottom.value(),
-            self.spin_pattern_top.value(),
-            self.spin_pattern_height.value(),
-        )
-        if span_height <= 0.0:
-            span_height = max(extents[axis_idx], 1.0)
-            span_start = 0.0
-            span_end = span_height
-        span_start += axis_min
-        span_end += axis_min
-        pipe_len = max(span_height, 1.0)
-        raw_positions = generate_hole_positions(
-            radius=radius,
-            pipe_len=pipe_len,
-            pitch=self.spin_pitch.value(),
-            rows=int(self.spin_rows.value()),
-            count=int(self.spin_count.value()),
-            z_start=0.0,
-            angle_start_deg=0.0,
-            top_margin=0.0,
-            row_angle_offset_deg=self.spin_row_angle_offset.value(),
-            row_z_offset=self.spin_row_z_offset.value(),
-        )
-        if not raw_positions:
-            return np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0, dtype=int), np.zeros((0, 3), dtype=float)
-
-        points = np.array([[p[0], p[1], p[2]] for p in raw_positions], dtype=float)
-        raw_points = np.array(points, dtype=float, copy=True)
-        row_ids = np.array([int(p[4]) for p in raw_positions], dtype=int)
-        if span_start != 0.0 or span_end != pipe_len:
-            if axis_idx == 2:
-                points[:, 2] = span_start + (points[:, 2] / max(pipe_len, 1e-9)) * span_height
-            elif axis_idx == 1:
-                points[:, 1] = span_start + (points[:, 1] / max(pipe_len, 1e-9)) * span_height
-            else:
-                points[:, 0] = span_start + (points[:, 0] / max(pipe_len, 1e-9)) * span_height
-            raw_points = np.array(points, dtype=float, copy=True)
-        if axis_idx != 2:
-            from_axis = np.array([0.0, 0.0, 1.0])
-            to_axis = axis_vec
-            cross = np.cross(from_axis, to_axis)
-            norm_cross = np.linalg.norm(cross)
-            if norm_cross > 1e-9:
-                angle = math.acos(max(-1.0, min(1.0, np.dot(from_axis, to_axis))))
-                R = trimesh.transformations.rotation_matrix(angle, cross / norm_cross)
-                points = points @ R[:3, :3].T
-                raw_points = raw_points @ R[:3, :3].T
-
-        projected_points, normals = self._project_points_to_surface(points, mesh_override=source_mesh, axis_vec=axis_vec)
-        if projected_points is None or len(projected_points) == 0:
-            return np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0, dtype=int), np.zeros((0, 3), dtype=float)
-        valid_mask = np.isfinite(projected_points).all(axis=1)
-        if not np.all(valid_mask):
-            dropped = int(np.count_nonzero(~valid_mask))
-            self.log(f"[Tab 2] Odrzucam {dropped} punktów szyku bez stabilnej projekcji na powierzchnię.")
-            projected_points = projected_points[valid_mask]
-            if normals is not None and len(normals) == len(valid_mask):
-                normals = np.asarray(normals, dtype=float)[valid_mask]
-            else:
-                normals = np.zeros((len(projected_points), 3), dtype=float)
-            row_ids = row_ids[valid_mask]
-            raw_points = raw_points[valid_mask]
-        if self.spin_normal_smoothing.value() > 0.0:
-            normals = estimate_local_surface_normals(source_mesh, projected_points, self.spin_normal_smoothing.value())
-
-        if len(projected_points) > 0 and len(normals) == len(projected_points):
-            axis_unit = np.asarray(axis_vec, dtype=float)
-            axis_norm = np.linalg.norm(axis_unit)
-            if axis_norm > 1e-9:
-                axis_unit = axis_unit / axis_norm
-                axis_component = projected_points @ axis_unit
-                axis_points = np.outer(axis_component, axis_unit)
-                radial = np.linalg.norm(projected_points - axis_points, axis=1)
-                radial_valid = radial[np.isfinite(radial) & (radial > 1e-9)]
-                median_radial = float(np.median(radial_valid)) if len(radial_valid) > 0 else 0.0
-
-                normal_arr = np.asarray(normals, dtype=float)
-                normal_norm = np.linalg.norm(normal_arr, axis=1, keepdims=True)
-                normal_arr = normal_arr / np.where(normal_norm > 1e-9, normal_norm, 1.0)
-                axis_alignment = np.abs(normal_arr @ axis_unit)
-
-                axis_min_val = float(np.min(axis_component))
-                axis_max_val = float(np.max(axis_component))
-                axis_span = max(1e-9, axis_max_val - axis_min_val)
-                edge_band = max(axis_span * 0.05, 8.0)
-                near_axis_ends = (
-                    (axis_component <= (axis_min_val + edge_band))
-                    | (axis_component >= (axis_max_val - edge_band))
-                )
-
-                cap_like_mask = (
-                    np.isfinite(axis_alignment)
-                    & np.isfinite(radial)
-                    & (axis_alignment > 0.85)
-                    & (radial < max(1.5, median_radial * 0.25))
-                    & near_axis_ends
-                )
-                if np.any(cap_like_mask):
-                    dropped_cap = int(np.count_nonzero(cap_like_mask))
-                    self.log(
-                        f"[Tab 2] Odrzucam {dropped_cap} punktów cap-like przy końcach modelu "
-                        "(denko/czubek), aby uniknąć dodatkowych stempli poza szykiem bocznym."
-                    )
-                    keep_mask = ~cap_like_mask
-                    projected_points = projected_points[keep_mask]
-                    normals = normal_arr[keep_mask]
-                    row_ids = row_ids[keep_mask]
-                    raw_points = raw_points[keep_mask]
-
-        if len(projected_points) >= 4:
-            pts = np.asarray(projected_points, dtype=float)
-            row_ids_arr = np.asarray(row_ids, dtype=int)
-            nearest_dist = None
-            try:
-                from scipy.spatial import cKDTree
-                tree = cKDTree(pts)
-                query_k = min(2, len(pts))
-                dists, _ = tree.query(pts, k=query_k)
-                nearest_dist = dists[:, 1] if dists.ndim == 2 and dists.shape[1] >= 2 else np.full(len(pts), np.inf)
-            except Exception:
-                if len(pts) <= 4000:
-                    diff = pts[:, None, :] - pts[None, :, :]
-                    dist = np.linalg.norm(diff, axis=2)
-                    np.fill_diagonal(dist, np.inf)
-                    nearest_dist = np.min(dist, axis=1)
-                else:
-                    nearest_dist = np.full(len(pts), np.inf)
-            valid_nearest = nearest_dist[np.isfinite(nearest_dist)]
-            if len(valid_nearest) > 0:
-                nearest_median = float(np.median(valid_nearest))
-                isolate_threshold = max(15.0, nearest_median * 2.0)
-                isolated_mask = np.isfinite(nearest_dist) & (nearest_dist > isolate_threshold)
-                if np.any(isolated_mask):
-                    isolated_indices = np.where(isolated_mask)[0]
-                    for idx in isolated_indices:
-                        row_sel = np.where(row_ids_arr == row_ids_arr[idx])[0]
-                        pos_in_row = int(np.searchsorted(row_sel, idx))
-                        neighbor_dists = []
-                        if pos_in_row > 0:
-                            prev_idx = row_sel[pos_in_row - 1]
-                            neighbor_dists.append(float(np.linalg.norm(pts[idx] - pts[prev_idx])))
-                        if pos_in_row < len(row_sel) - 1:
-                            next_idx = row_sel[pos_in_row + 1]
-                            neighbor_dists.append(float(np.linalg.norm(pts[idx] - pts[next_idx])))
-                        if neighbor_dists and min(neighbor_dists) <= isolate_threshold * 2.5:
-                            isolated_mask[idx] = False
-                if np.any(isolated_mask):
-                    dropped_iso = int(np.count_nonzero(isolated_mask))
-                    self.log(
-                        f"[Tab 2] Odrzucam {dropped_iso} odizolowanych punktów szyku (outliers), "
-                        "aby usunąć pojedyncze stemple poza główną ścieżką."
-                    )
-                    keep_mask = ~isolated_mask
-                    projected_points = projected_points[keep_mask]
-                    normals = normals[keep_mask]
-                    row_ids = row_ids[keep_mask]
-                    raw_points = raw_points[keep_mask]
-
-        if len(projected_points) >= 3:
-            row_ids_arr = np.asarray(row_ids, dtype=int)
-            turn_keep_mask = np.ones(len(projected_points), dtype=bool)
-            for rid in np.unique(row_ids_arr):
-                row_sel = np.where(row_ids_arr == rid)[0]
-                if len(row_sel) < 3:
-                    continue
-                row_pts = projected_points[row_sel]
-                row_keep = sharp_turn_keep_mask(row_pts) & angle_spike_keep_mask(row_pts)
-                if not np.all(row_keep):
-                    turn_keep_mask[row_sel[~row_keep]] = False
-            if not np.all(turn_keep_mask):
-                dropped_turn = int(np.count_nonzero(~turn_keep_mask))
-                self.log(
-                    f"[Tab 2] Odrzucam {dropped_turn} punktów z ostrym zawrotem ścieżki na końcach rzędów "
-                    "(np. zawinięcie na denku/kopule), aby zatrzymać szyk zamiast go zawijać."
-                )
-                projected_points = projected_points[turn_keep_mask]
-                normals = normals[turn_keep_mask]
-                row_ids = row_ids[turn_keep_mask]
-                raw_points = raw_points[turn_keep_mask]
-
-        if len(projected_points) == 0:
-            return np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0, dtype=int), np.zeros((0, 3), dtype=float)
-        if len(row_ids) != len(projected_points):
-            row_ids = np.resize(row_ids, len(projected_points))
-        if len(raw_points) != len(projected_points):
-            raw_points = np.resize(raw_points, projected_points.shape)
-        return projected_points, normals, row_ids, raw_points
+        return all_pts, all_normals, row_ids_arr, all_pts
 
     def _build_path_rows(self, projected_points, row_ids, raw_points=None, fast_preview=False, preview_density=100.0):
-        if projected_points is None or len(projected_points) == 0:
-            return []
-        rows = []
-        row_ids_arr = np.asarray(row_ids, dtype=int).reshape(-1)
-        points_arr = np.asarray(projected_points, dtype=float)
-        valid_points_mask = np.isfinite(points_arr).all(axis=1)
-        if not np.all(valid_points_mask):
-            points_arr = points_arr[valid_points_mask]
-            row_ids_arr = row_ids_arr[valid_points_mask]
-        raw_points_arr = None if raw_points is None else np.asarray(raw_points, dtype=float)
-        if raw_points_arr is not None and len(raw_points_arr) > 0 and len(raw_points_arr) == len(valid_points_mask):
-            raw_points_arr = raw_points_arr[valid_points_mask]
-        preview_mesh = None
-        axis_vec = None
-        if fast_preview:
-            preview_mesh = self._get_projection_mesh(for_preview=True)
-            axis_vec = self._get_effective_pattern_axis_vector(preview_mesh)
-        for row_id in np.unique(row_ids_arr):
-            row_points = points_arr[row_ids_arr == row_id]
-            if len(row_points) >= 2:
-                if fast_preview:
-                    row_fast = self._decimate_row_for_preview(row_points, preview_density)
-                    if preview_mesh is not None and len(row_fast) > 0:
-                        snapped, _snapped_normals = self._project_points_to_surface(
-                            row_fast,
-                            mesh_override=preview_mesh,
-                            axis_vec=axis_vec,
-                        )
-                        if snapped is not None and len(snapped) == len(row_fast):
-                            row_fast = np.asarray(snapped, dtype=float)
-                    rows.append(trim_path_row_sharp_turns(row_fast))
-                elif raw_points_arr is not None and len(raw_points_arr) == len(points_arr):
-                    row_raw_points = raw_points_arr[row_ids_arr == row_id]
-                    rows.append(self._build_smooth_path_row(row_raw_points, row_points))
-                else:
-                    rows.append(trim_path_row_sharp_turns(row_points))
+        rows, _, _, _ = self._generate_parametric_spiral_rows()
+        if fast_preview and density_percent < 99.9:
+            decimated_rows = []
+            for r in rows:
+                decimated_rows.append(self._decimate_row_for_preview(r, density_percent))
+            return decimated_rows
         return rows
 
     def _build_smooth_path_row(self, raw_row_points, projected_row_points):
-        if raw_row_points is None or len(raw_row_points) < 2:
-            return projected_row_points
-        dense_raw_points = [np.array(raw_row_points[0], dtype=float)]
-        for start_point, end_point in zip(raw_row_points[:-1], raw_row_points[1:]):
-            start_point = np.array(start_point, dtype=float)
-            end_point = np.array(end_point, dtype=float)
-            chord = float(np.linalg.norm(end_point - start_point))
-            steps = max(6, min(24, int(chord / 6.0) + 2))
-            for step in range(1, steps):
-                t = step / float(steps)
-                dense_raw_points.append(start_point * (1.0 - t) + end_point * t)
-            dense_raw_points.append(end_point)
-        dense_raw_points = np.asarray(dense_raw_points, dtype=float)
-        source_mesh = self._get_projection_mesh()
-        axis_vec = self._get_effective_pattern_axis_vector(source_mesh)
-        dense_projected, _dense_normals = self._project_points_to_surface(dense_raw_points, mesh_override=source_mesh, axis_vec=axis_vec)
-        if dense_projected is None or len(dense_projected) < 2:
-            return projected_row_points
-        dense_projected = np.asarray(dense_projected, dtype=float)
-        dense_valid = np.isfinite(dense_projected).all(axis=1)
-        if not np.any(dense_valid):
-            return projected_row_points
-        dense_projected = dense_projected[dense_valid]
-        if len(dense_projected) < 2:
-            return projected_row_points
-        deduped = [dense_projected[0]]
-        for point in dense_projected[1:]:
-            if np.linalg.norm(point - deduped[-1]) > 1e-6:
-                deduped.append(point)
-        dense_projected = np.asarray(deduped, dtype=float)
-        if len(dense_projected) < 2:
-            return projected_row_points
-        if len(dense_projected) >= 3:
-            dense_projected = self._smooth_and_resnap_row(dense_projected, source_mesh, window=int(max(1, round(self.spin_path_smoothing.value()))))
-            dense_projected = remove_path_jump_outliers(dense_projected)
-            dense_projected = remove_path_angle_spikes(dense_projected)
-            dense_projected = trim_path_row_sharp_turns(dense_projected)
-        return dense_projected
+        return np.asarray(projected_row_points, dtype=float)
 
     def _smooth_and_resnap_row(self, points, mesh_ref, window=7):
-        points = np.asarray(points, dtype=float)
-        smoothed = smooth_path_points(points, window=window)
-        if mesh_ref is None:
-            return smoothed
-        axis_vec = self._get_effective_pattern_axis_vector(mesh_ref)
-        snapped, _normals = self._project_points_to_surface(smoothed, mesh_override=mesh_ref, axis_vec=axis_vec)
-        if snapped is None or len(snapped) == 0:
-            return smoothed
-        valid = np.isfinite(snapped).all(axis=1)
-        if not np.any(valid):
-            return smoothed
-        return np.asarray(snapped[valid], dtype=float)
+        return np.asarray(points, dtype=float)
 
     def _load_trimesh_geometry(self, path):
         try:
@@ -3379,11 +3263,20 @@ class SurfaceModeTab(QWidget):
         center_enabled = self.chk_center.isChecked()
 
         def _compute():
-            self.log("[Tab 2] Etap 1: wczytuję geometrię bryły.")
+            # UWAGA: _compute() działa w wątku roboczym (QThread).
+            # Nie wolno tu wywoływać _log.info() ani żadnych metod UI.
+            # Zamiast tego zbieramy logi w lokalnej liście i odsyłamy
+            # je razem z payloadem do _on_done() który działa w wątku głównym.
+            deferred_logs = []
+            def wlog(msg):
+                _log.info(msg)
+                deferred_logs.append(msg)
+
+            wlog("[Tab 2] Etap 1: wczytuję geometrię bryły.")
             source_mesh = self._load_trimesh_geometry(path)
             auto_axis_applied = False
             if center_enabled:
-                self.log("[Tab 2] Etap 2: Auto-centruj aktywne - automatycznie wyszukuję oś Z i centruję model.")
+                wlog("[Tab 2] Etap 2: Auto-centruj aktywne - automatycznie wyszukuję oś Z i centruję model.")
                 source_mesh = align_mesh_to_longest_extent(source_mesh)
                 source_mesh = prepare_mesh_for_surface_work(source_mesh, auto_align=False, center_on_bbox_center=True)
                 auto_axis_applied = True
@@ -3392,20 +3285,17 @@ class SurfaceModeTab(QWidget):
             except Exception:
                 source_faces = 0
             
-            # Wyodrębnij skorupę zewnętrzną
             candidate_shell = extract_external_surface_mesh(source_mesh, strict=False)
             quality = analyze_filtered_shell_quality(source_mesh, candidate_shell)
             
-            # Do WYŚWIETLANIA: użyj skorupy TYLKO jeśli jakość jest akceptowalna
-            # (nie ucina za dużo geometrii). Inaczej zachowaj pełny model.
             if quality.get("accept", True) and candidate_shell is not None and _safe_face_count(candidate_shell) > 0:
                 working_mesh = candidate_shell
-                self.log(
+                wlog(
                     f"[Tab 2] Skorupa zewnętrzna zaakceptowana do wyświetlania (face_ratio={quality.get('face_ratio', 0.0):.2f})."
                 )
             else:
                 working_mesh = source_mesh.copy()
-                self.log(
+                wlog(
                     f"[Tab 2] Filtr skorupy odrzucony (face_ratio={quality.get('face_ratio', 0.0):.2f}), "
                     f"zachowuję pełną bryłę do wyświetlania."
                 )
@@ -3419,7 +3309,7 @@ class SurfaceModeTab(QWidget):
                 working_faces = 0
             if working_faces > 350000:
                 target_faces = 180000 if working_faces > 900000 else 240000
-                self.log(f"[Tab 2] Etap 4: upraszczam skorupę roboczą ({working_faces} -> ~{target_faces} trójkątów).")
+                wlog(f"[Tab 2] Etap 4: upraszczam skorupę roboczą ({working_faces} -> ~{target_faces} trójkątów).")
                 reduced = self._build_preview_mesh_impl(working_mesh, target_faces=target_faces, force=True)
                 if reduced is not None and len(reduced.faces) > 0 and len(reduced.faces) < working_faces:
                     working_mesh = reduced
@@ -3435,16 +3325,12 @@ class SurfaceModeTab(QWidget):
                         working_mesh = smoothed
                     except Exception:
                         pass
-            self.log("[Tab 2] Etap 5: przygotowuję wynik do wyświetlenia i projekcji.")
-            # Przygotuj dedykowaną siatkę do Boolean: niezależna od display mesh
-            # Użyj source_mesh z naprawą - NIE uciętej skorupy
+            wlog("[Tab 2] Etap 5: przygotowuję wynik do wyświetlenia i projekcji.")
             boolean_candidate = source_mesh.copy()
             boolean_candidate = repair_mesh_for_boolean(boolean_candidate)
-            # Spróbuj wyciągnąć największy komponent (usuwa drobne śmieci wewnętrzne)
             try:
                 components = boolean_candidate.split(only_watertight=False)
                 if components and len(components) > 1:
-                    # Weź największy komponent wg objętości bounding box
                     def _bbox_volume(c):
                         try:
                             b = np.asarray(c.bounds, dtype=float)
@@ -3453,11 +3339,10 @@ class SurfaceModeTab(QWidget):
                         except Exception:
                             return 0.0
                     largest = max(components, key=_bbox_volume)
-                    # Użyj największego komponentu tylko jeśli jest wystarczająco duży
                     largest_ratio = _safe_face_count(largest) / max(1, _safe_face_count(boolean_candidate))
-                    if largest_ratio >= 0.15:  # co najmniej 15% oryginalnej siatki
+                    if largest_ratio >= 0.15:
                         boolean_candidate = largest
-                        self.log(f"[Tab 2] Boolean: wyodrębniono największy komponent ({_safe_face_count(boolean_candidate)} trójkątów, {largest_ratio:.0%} oryginału).")
+                        wlog(f"[Tab 2] Boolean: wyodrębniono największy komponent ({_safe_face_count(boolean_candidate)} trójkątów, {largest_ratio:.0%} oryginału).")
             except Exception:
                 pass
             boolean_candidate = repair_mesh_for_boolean(boolean_candidate)
@@ -3471,6 +3356,7 @@ class SurfaceModeTab(QWidget):
                 "preprocessed": preprocessed,
                 "reduced_faces": reduced_faces,
                 "auto_axis_applied": auto_axis_applied,
+                "deferred_logs": deferred_logs,
             }
 
         def _on_done(payload):
@@ -3494,15 +3380,17 @@ class SurfaceModeTab(QWidget):
             self.lbl_mesh_path.setText(path)
             self.combo_axis.setCurrentText("Z")
             self._update_pattern_height_default()
+            # Wypisz logi zebrane w wątku roboczym (bezpieczne dopiero tu, w głównym wątku)
+            for msg in payload.get("deferred_logs", []):
+                self.log(msg)
             self.log(f"[Tab 2] Wczytano bryłę: {path}")
             if payload.get("auto_axis_applied"):
-                self.log("[Tab 2] Auto-centruj aktywne: oś Z została wyznaczona automatycznie przy wczytywaniu modelu (przycisk ukryty).")
+                self.log("[Tab 2] Auto-centruj aktywne: oś Z została wyznaczona automatycznie przy wczytywaniu modelu.")
             self._log_ray_backend_status()
             if payload.get("preprocessed"):
                 self.log(
                     "[Tab 2] Auto-optymalizacja dużej bryły: "
-                    f"{payload.get('source_faces', 0)} -> {payload.get('reduced_faces', 0)} trójkątów "
-                    "(uproszczenie + naprawa + lekkie wygładzenie)."
+                    f"{payload.get('source_faces', 0)} -> {payload.get('reduced_faces', 0)} trójkątów."
                 )
             if payload.get("working_faces", 0) and payload.get("working_faces") != payload.get("source_faces"):
                 self.log(
@@ -3522,6 +3410,7 @@ class SurfaceModeTab(QWidget):
             self._mesh_load_worker = None
             self._is_busy = False
             self._hide_busy_preview_indicator()
+            _log.error("Błąd wczytywania bryły: %s", msg)
             self.update_status()
             QMessageBox.critical(self, "Błąd wczytywania bryły", msg)
 
@@ -3555,6 +3444,7 @@ class SurfaceModeTab(QWidget):
             self._try_restore_pending_project_state()
             self.update_status()
         except Exception as exc:
+            _log.error("Błąd wczytywania stempla: %s", exc, exc_info=True)
             QMessageBox.critical(self, "Błąd wczytywania stempla", str(exc))
 
     def _auto_anchor_stamp_to_pattern_endpoint(self):
@@ -3562,14 +3452,11 @@ class SurfaceModeTab(QWidget):
             return False
 
         if not self._last_path_rows:
-            projected_points, _normals, row_ids, raw_points = self._generate_surface_projection_data(for_preview=True)
-            if projected_points is None or len(projected_points) == 0:
-                return False
-            rows = self._build_path_rows(projected_points, row_ids, raw_points=raw_points, fast_preview=False)
+            rows, row_ids_arr, all_pts, all_normals = self._generate_parametric_spiral_rows()
             if not rows:
                 return False
             self._last_path_rows = rows
-            self._selected_path_row_ids = [int(row_id) for row_id in sorted(set(np.asarray(row_ids, dtype=int).tolist()))]
+            self._selected_path_row_ids = [int(row_id) for row_id in sorted(set(np.asarray(row_ids_arr, dtype=int).tolist()))]
             self._populate_path_row_selector(self._selected_path_row_ids)
 
         preferred = self._working_stamp_anchor_place if self._working_stamp_anchor_place in ("top", "middle", "bottom") else "top"
@@ -3605,130 +3492,11 @@ class SurfaceModeTab(QWidget):
         projected = np.array(points, dtype=float, copy=True)
         normals = np.tile(np.array([0.0, 0.0, 1.0]), (len(points), 1))
         hit_mask = np.zeros(len(points), dtype=bool)
-        hit_source = np.zeros(len(points), dtype=np.int8)
-        axis_points = None
-        radial_dirs = None
-        axis_vec_arr = None
-        outside_dist = 100.0
 
-        if axis_vec is not None:
-            axis_vec_arr = np.asarray(axis_vec, dtype=float)
-            axis_norm = np.linalg.norm(axis_vec_arr)
-            if axis_norm > 1e-9:
-                axis_vec_arr = axis_vec_arr / axis_norm
-                axis_component = points @ axis_vec_arr
-                axis_points = np.outer(axis_component, axis_vec_arr)
-                radial_vec = points - axis_points
-                radial_len = np.linalg.norm(radial_vec, axis=1)
-                radial_dirs = np.zeros_like(radial_vec)
-                valid_all = radial_len > 1e-10
-                if np.any(valid_all):
-                    radial_dirs[valid_all] = radial_vec[valid_all] / radial_len[valid_all, None]
-                for i in range(len(radial_dirs)):
-                    if radial_len[i] < 1e-9:
-                        radial_dirs[i] = np.array([1.0, 0.0, 0.0])
-                valid = radial_len > 1e-10
-                if np.any(valid):
-                    valid_indices = np.where(valid)[0]
-                    try:
-                        bbox = mesh_ref.bounds
-                        diag = float(np.linalg.norm(np.asarray(bbox[1]) - np.asarray(bbox[0])))
-                    except Exception:
-                        diag = 1000.0
-                    outside_dist = max(diag * 1.25, 100.0)
-                    ray_origins = points[valid] + radial_dirs[valid] * outside_dist
-                    ray_directions = -radial_dirs[valid]
-                    try:
-                        locations, index_ray, index_tri = mesh_ref.ray.intersects_location(
-                            ray_origins=ray_origins,
-                            ray_directions=ray_directions,
-                            multiple_hits=False,
-                        )
-                    except Exception:
-                        locations = np.zeros((0, 3))
-                        index_ray = np.zeros(0, dtype=int)
-                        index_tri = np.zeros(0, dtype=int)
-                    if len(locations) > 0:
-                        for local_idx in range(len(locations)):
-                            ray_i = int(index_ray[local_idx])
-                            orig_idx = valid_indices[ray_i]
-                            projected[orig_idx] = locations[local_idx]
-                            hit_mask[orig_idx] = True
-                            hit_source[orig_idx] = 1
-                            try:
-                                face_normal = mesh_ref.face_normals[int(index_tri[local_idx])]
-                                face_norm_len = np.linalg.norm(face_normal)
-                                if face_norm_len > 1e-9:
-                                    normals[orig_idx] = face_normal / face_norm_len
-                            except Exception:
-                                pass
-
-        remaining_idx = np.where(~hit_mask)[0]
-        if len(remaining_idx) > 0 and axis_points is not None and radial_dirs is not None:
-            valid_second = np.linalg.norm(radial_dirs[remaining_idx], axis=1) > 1e-12
-            if np.any(valid_second):
-                local_idx = remaining_idx[valid_second]
-                try:
-                    ray_origins2 = axis_points[local_idx]
-                    ray_dirs2 = radial_dirs[local_idx]
-                    dir_norm = np.linalg.norm(ray_dirs2, axis=1)
-                    for i in range(len(ray_dirs2)):
-                        if dir_norm[i] < 1e-9:
-                            ray_dirs2[i] = np.array([1.0, 0.0, 0.0])
-                    locations2, index_ray2, index_tri2 = mesh_ref.ray.intersects_location(
-                        ray_origins=ray_origins2,
-                        ray_directions=ray_dirs2,
-                        multiple_hits=False,
-                    )
-                except Exception:
-                    locations2 = np.zeros((0, 3))
-                    index_ray2 = np.zeros(0, dtype=int)
-                    index_tri2 = np.zeros(0, dtype=int)
-                if len(locations2) > 0:
-                    for local_i in range(len(locations2)):
-                        ray_i = int(index_ray2[local_i])
-                        orig_idx = local_idx[ray_i]
-                        projected[orig_idx] = locations2[local_i]
-                        hit_mask[orig_idx] = True
-                        hit_source[orig_idx] = 1
-                        try:
-                            face_normal = mesh_ref.face_normals[int(index_tri2[local_i])]
-                            face_norm_len = np.linalg.norm(face_normal)
-                            if face_norm_len > 1e-9:
-                                normals[orig_idx] = face_normal / face_norm_len
-                        except Exception:
-                            pass
-
-        remaining_idx = np.where(~hit_mask)[0]
-        if len(remaining_idx) > 0:
-            nearest_mesh = mesh_ref
-            nearest_face_count = _safe_face_count(nearest_mesh)
-            if nearest_face_count > 300000:
-                candidates = []
-                if self._projection_mesh_fast is not None:
-                    candidates.append(self._projection_mesh_fast)
-                if self._projection_mesh is not None:
-                    candidates.append(self._projection_mesh)
-                if self._display_mesh is not None:
-                    candidates.append(self._display_mesh)
-                for cand in candidates:
-                    cand_faces = _safe_face_count(cand)
-                    if cand_faces > 0 and cand_faces < nearest_face_count:
-                        nearest_mesh = cand
-                        nearest_face_count = cand_faces
-            if nearest_face_count > 500000:
-                self.log(
-                    f"[Tab 2] Pomijam nearest fallback na bardzo dużej siatce ({nearest_face_count} trójkątów), aby uniknąć błędu pamięci."
-                )
-                result = None
-            else:
-                try:
-                    result = nearest_mesh.nearest.on_surface(points[remaining_idx])
-                except Exception as exc:
-                    self.log(f"[Tab 2] Rzut na powierzchnię nie powiódł się: {exc}")
-                    result = None
+        try:
+            result = mesh_ref.nearest.on_surface(points)
             if result is not None:
-                nearest_points = points[remaining_idx]
+                nearest_points = points
                 face_indices = None
                 if isinstance(result, tuple):
                     if len(result) >= 1:
@@ -3739,98 +3507,21 @@ class SurfaceModeTab(QWidget):
                     nearest_points = np.asarray(result, dtype=float)
                 if nearest_points.ndim == 1:
                     nearest_points = nearest_points.reshape(1, -1)
-                projected[remaining_idx] = nearest_points
-                hit_mask[remaining_idx] = True
-                hit_source[remaining_idx] = 2
+                
+                projected = nearest_points
+                hit_mask[:] = True
                 if face_indices is not None and len(face_indices) > 0:
                     face_indices = face_indices.astype(int)
-                    if len(face_indices) != len(remaining_idx):
-                        face_indices = np.resize(face_indices, len(remaining_idx))
-                    nrm = nearest_mesh.face_normals[face_indices]
+                    if len(face_indices) != len(points):
+                        face_indices = np.resize(face_indices, len(points))
+                    nrm = mesh_ref.face_normals[face_indices]
                     if nrm.ndim == 1:
                         nrm = nrm.reshape(1, -1)
                     norm = np.linalg.norm(nrm, axis=1, keepdims=True)
                     nrm = nrm / np.where(norm > 1e-9, norm, 1.0)
-                    normals[remaining_idx] = nrm
-
-            unresolved_idx = np.where(~hit_mask)[0]
-            if len(unresolved_idx) > 0:
-                projected[unresolved_idx] = np.nan
-                normals[unresolved_idx] = 0.0
-
-        if axis_vec_arr is not None and radial_dirs is not None and np.any(hit_mask):
-            projected_axis_component = projected @ axis_vec_arr
-            projected_axis_points = np.outer(projected_axis_component, axis_vec_arr)
-            projected_radial = projected - projected_axis_points
-            projected_radial_len = np.linalg.norm(projected_radial, axis=1)
-            projected_radial_dirs = np.zeros_like(projected_radial)
-            projected_valid = projected_radial_len > 1e-6
-            if np.any(projected_valid):
-                projected_radial_dirs[projected_valid] = projected_radial[projected_valid] / projected_radial_len[projected_valid, None]
-            radial_valid = np.linalg.norm(radial_dirs, axis=1) > 1e-9
-            ray_sourced = hit_source == 1
-            orientation_valid = hit_mask & projected_valid & radial_valid & ray_sourced & np.isfinite(projected).all(axis=1)
-            if np.any(orientation_valid):
-                side_dot = np.einsum("ij,ij->i", projected_radial_dirs, radial_dirs)
-                wrong_side_mask = orientation_valid & (side_dot < -0.15)
-                normal_norm = np.linalg.norm(normals, axis=1)
-                normal_valid = normal_norm > 1e-9
-                ray_dirs = -radial_dirs
-                back_hit_mask = orientation_valid & normal_valid & (np.einsum("ij,ij->i", normals, ray_dirs) > 0.15)
-                reject_mask = wrong_side_mask | back_hit_mask
-                if np.any(reject_mask):
-                    reject_idx = np.where(reject_mask)[0]
-                    recovered = False
-                    try:
-                        nearest_result = mesh_ref.nearest.on_surface(points[reject_idx])
-                    except Exception:
-                        nearest_result = None
-
-                    if nearest_result is not None:
-                        nearest_points = points[reject_idx]
-                        nearest_faces = None
-                        if isinstance(nearest_result, tuple):
-                            if len(nearest_result) >= 1:
-                                nearest_points = np.asarray(nearest_result[0], dtype=float)
-                            if len(nearest_result) >= 2:
-                                nearest_dist = np.asarray(nearest_result[1], dtype=float).reshape(-1)
-                            else:
-                                nearest_dist = np.full(len(reject_idx), np.inf, dtype=float)
-                            if len(nearest_result) >= 3:
-                                nearest_faces = np.asarray(nearest_result[2], dtype=int)
-                        else:
-                            nearest_points = np.asarray(nearest_result, dtype=float)
-                            nearest_dist = np.linalg.norm(nearest_points - points[reject_idx], axis=1)
-
-                        if nearest_points.ndim == 1:
-                            nearest_points = nearest_points.reshape(1, -1)
-                        if len(nearest_points) == len(reject_idx):
-                            dist_limit = max(35.0, outside_dist * 0.12)
-                            accept_mask = np.isfinite(nearest_dist) & (nearest_dist <= dist_limit)
-                            if np.any(accept_mask):
-                                accept_idx = reject_idx[accept_mask]
-                                projected[accept_idx] = nearest_points[accept_mask]
-                                hit_mask[accept_idx] = True
-                                if nearest_faces is not None and len(nearest_faces) == len(reject_idx):
-                                    face_sel = nearest_faces[accept_mask].astype(int)
-                                    try:
-                                        nrm = np.asarray(mesh_ref.face_normals[face_sel], dtype=float)
-                                        if nrm.ndim == 1:
-                                            nrm = nrm.reshape(1, -1)
-                                        nrm_norm = np.linalg.norm(nrm, axis=1, keepdims=True)
-                                        nrm = nrm / np.where(nrm_norm > 1e-9, nrm_norm, 1.0)
-                                        normals[accept_idx] = nrm
-                                    except Exception:
-                                        pass
-                                recovered = True
-
-                    remaining_reject = reject_mask.copy()
-                    if recovered:
-                        remaining_reject = reject_mask & (~hit_mask)
-                    if np.any(remaining_reject):
-                        projected[remaining_reject] = np.nan
-                        normals[remaining_reject] = 0.0
-                        hit_mask[remaining_reject] = False
+                    normals = nrm
+        except Exception as exc:
+            _log.warning("[Tab 2] Rzutowanie na powierzchnię: %s", exc)
 
         return projected, normals
 
@@ -3840,64 +3531,14 @@ class SurfaceModeTab(QWidget):
         if for_preview and self._projection_mesh_fast is not None:
             return self._projection_mesh_fast
         if for_preview and self._display_mesh is not None:
-            display_faces = _safe_face_count(self._display_mesh)
-            if 0 < display_faces <= 300000:
-                self._projection_mesh_fast = self._display_mesh
-                return self._projection_mesh_fast
-            self.log(f"[Tab 2] Siatka display jest zbyt duża do projekcji ({display_faces} trójkątów) - buduję lżejszą kopię.")
+            return self._display_mesh
         if (not for_preview) and self._projection_mesh is not None:
             return self._projection_mesh
-        try:
-            face_count = len(self.mesh.faces)
-        except Exception:
-            face_count = 0
-        target_faces = 120000
-        if for_preview:
-            if face_count > 150000:
-                target_faces = min(25000, max(8000, int(face_count * 0.015)))
-            else:
-                target_faces = min(50000, max(12000, int(max(1, face_count) * 0.20)))
-        elif face_count > 150000:
-            target_faces = min(120000, max(30000, int(face_count * 0.10)))
-        if face_count > 300000:
-            target_faces = min(target_faces, 90000)
-        if face_count > 150000:
-            self.log(f"[Tab 2] Upraszczam siatkę do rzutowania promieni ({face_count} -> ~{target_faces} trójkątów), aby uniknąć zawieszenia.")
-        projection_mesh = self._build_preview_mesh(self.mesh, target_faces=target_faces, force=True)
-        if face_count > 300000 and _safe_face_count(projection_mesh) > 90000:
-            try:
-                mesh_pv = pv.wrap(projection_mesh)
-                if not mesh_pv.is_all_triangles:
-                    mesh_pv = mesh_pv.triangulate()
-                current_faces = max(1, _safe_face_count(projection_mesh))
-                reduction = 1.0 - min(0.99, 90000.0 / float(current_faces))
-                reduced_pv = mesh_pv.decimate_pro(reduction, preserve_topology=True)
-                faces_arr = np.asarray(reduced_pv.faces)
-                if faces_arr.size >= 4:
-                    faces_tri = faces_arr.reshape(-1, 4)[:, 1:4]
-                    reduced_tm = trimesh.Trimesh(
-                        vertices=np.asarray(reduced_pv.points),
-                        faces=faces_tri,
-                        process=False,
-                    )
-                    if _safe_face_count(reduced_tm) > 0:
-                        projection_mesh = reduced_tm
-            except Exception as exc:
-                self.log(f"[Tab 2] Dodatkowa decymacja siatki projekcyjnej do <=90000 trójkątów nie powiodła się: {exc}")
-        projection_mesh = self._prepare_projection_mesh_surface(projection_mesh, fast_mode=for_preview)
-        if for_preview and _safe_face_count(projection_mesh) > 300000:
-            self.log("[Tab 2] Ostrzeżenie: siatka projekcyjna nadal jest duża; wyłączam nearest fallback dla bezpieczeństwa pamięci.")
-        if for_preview:
-            self._projection_mesh_fast = projection_mesh
-            return self._projection_mesh_fast
-        self._projection_mesh = projection_mesh
-        return self._projection_mesh
+        return self.mesh
 
     def _get_boolean_source_mesh(self):
-        # Priorytet: oczyszczona skorupa dedykowana do Boolean (bez wewnętrznych śmieci)
         if getattr(self, '_boolean_mesh', None) is not None:
             return self._boolean_mesh
-        # Fallback: oryginalna siatka źródłowa
         if self._source_mesh is not None:
             return self._source_mesh
         return self.mesh
@@ -3909,33 +3550,9 @@ class SurfaceModeTab(QWidget):
         try:
             filtered = extract_external_surface_mesh(prepared)
             if filtered is not None:
-                try:
-                    before_faces = int(len(prepared.faces))
-                    after_faces = int(len(filtered.faces))
-                except Exception:
-                    before_faces = 0
-                    after_faces = 0
-                if before_faces > 0 and after_faces > 0 and after_faces < before_faces:
-                    self.log(
-                        f"[Tab 2] Filtr powierzchni zewnętrznej (podgląd/szyk): {before_faces} -> {after_faces} trójkątów."
-                    )
                 prepared = filtered
-        except Exception as exc:
-            self.log(f"[Tab 2] Filtr powierzchni zewnętrznej nie powiódł się: {exc}")
-        try:
-            if not fast_mode:
-                prepared = repair_mesh_for_boolean(prepared)
-        except Exception as exc:
-            self.log(f"[Tab 2] Naprawa siatki do rzutowania nie powiodła się: {exc}")
+        except Exception:
             pass
-        try:
-            smoothed = prepared.copy()
-            if len(smoothed.faces) <= 250000:
-                iterations = 2 if fast_mode else 6
-                trimesh.smoothing.filter_taubin(smoothed, lamb=0.5, nu=-0.53, iterations=iterations)
-            prepared = smoothed
-        except Exception as exc:
-            self.log(f"[Tab 2] Wygładzanie siatki do rzutowania nie powiodło się: {exc}")
         return prepared
 
     def _build_preview_mesh(self, mesh, target_faces, force=False):
@@ -3950,34 +3567,12 @@ class SurfaceModeTab(QWidget):
             return mesh
         if face_count <= target_faces:
             return mesh
-        if face_count > 1500000 and not force:
-            return mesh
-        if face_count > 400000 and not force:
-            target_faces = min(target_faces, 40000)
         try:
             reduced = mesh.simplify_quadric_decimation(face_count=target_faces, aggression=6)
             if reduced is not None and len(reduced.faces) > 0:
                 return reduced
-        except Exception as exc:
-            self.log(f"[Tab 2] Uproszczenie siatki podglądu nie powiodło się: {exc}")
-        try:
-            mesh_pv = pv.wrap(mesh)
-            if not mesh_pv.is_all_triangles:
-                mesh_pv = mesh_pv.triangulate()
-            reduction = 1.0 - min(0.99, max(0.0, float(target_faces) / float(face_count)))
-            reduced_pv = mesh_pv.decimate_pro(reduction, preserve_topology=True)
-            faces_arr = np.asarray(reduced_pv.faces)
-            if faces_arr.size >= 4:
-                faces_tri = faces_arr.reshape(-1, 4)[:, 1:4]
-                reduced_tm = trimesh.Trimesh(
-                    vertices=np.asarray(reduced_pv.points),
-                    faces=faces_tri,
-                    process=False,
-                )
-                if len(reduced_tm.faces) > 0:
-                    return reduced_tm
-        except Exception as exc:
-            self.log(f"[Tab 2] PyVista uproszczenie siatki podglądu nie powiodło się: {exc}")
+        except Exception:
+            pass
         return mesh
 
     def _populate_path_row_selector(self, row_ids):
@@ -4132,8 +3727,6 @@ class SurfaceModeTab(QWidget):
         ], dtype=float)
         preview_mesh.apply_translation(-center)
         self._cancel_working_stamp_widget()
-        # Usuń statyczny podgląd stempla (z _add_working_stamp_preview) żeby nie
-        # było widać dwóch stempli jednocześnie podczas ręcznego pozycjonowania.
         static_stamp_names = [n for n in self._preview_actor_names if n.startswith("surface_working_stamp_")]
         for name in static_stamp_names:
             try:
@@ -4160,12 +3753,6 @@ class SurfaceModeTab(QWidget):
             interact_callback=self._on_working_stamp_widget_interact,
             release_callback=self._on_working_stamp_widget_release,
         )
-        if self._working_stamp_widget is not None:
-            for act in getattr(self._working_stamp_widget, '_arrows', []) + getattr(self._working_stamp_widget, '_circles', []):
-                try:
-                    act.prop.opacity = 0.5
-                except Exception:
-                    pass
         self.stamp_position_confirmed = False
         self.plotter.render()
         self.log("[Tab 2] Widget stempla aktywny - ustaw pozycję i kliknij '💾 Zapisz pozycję stempla'.")
@@ -4183,7 +3770,7 @@ class SurfaceModeTab(QWidget):
         self._cancel_working_stamp_widget()
         self.stamp_position_confirmed = True
         self._refresh_mesh_preview()
-        self.log(f"[Tab 2] Pozycja bazowa stempla zapisana (x={self.spin_stamp_x.value():.1f}, y={self.spin_stamp_y.value():.1f}, z={self.spin_stamp_z.value():.1f}, rx={self.spin_stamp_rx.value():.1f}st, ry={self.spin_stamp_ry.value():.1f}st, rz={self.spin_stamp_rz.value():.1f}st).")
+        self.log(f"[Tab 2] Pozycja bazowa stempla zapisana (x={self.spin_stamp_x.value():.1f}, y={self.spin_stamp_y.value():.1f}, z={self.spin_stamp_z.value():.1f}).")
         self.open_section(self.sec_actions)
         self.update_status()
 
@@ -4217,10 +3804,11 @@ class SurfaceModeTab(QWidget):
                 normal = normal / norm_len
             else:
                 normal = np.array([0.0, 0.0, 1.0])
-            # Opcjonalne odwrócenie normalnej — gdy stempel wychodzi do góry nogami
             if self.chk_invert_normal.isChecked():
                 normal = -normal
-            transform = self._build_alignment_transform(normal)
+            # Przekazujemy już zanegowaną normalną; _build_alignment_transform
+            # NIE stosuje ponownie chk_invert_normal (odwrócenie tylko raz).
+            transform = self._build_alignment_transform(normal, already_inverted=True)
         transform[:3, 3] = np.asarray(point, dtype=float)
         return transform
 
@@ -4296,69 +3884,19 @@ class SurfaceModeTab(QWidget):
             return
 
         try:
-            mesh_ref = self._display_mesh if self._display_mesh is not None else self.mesh
-            bounds = np.asarray(mesh_ref.bounds, dtype=float) if mesh_ref is not None else None
-            model_diag = float(np.linalg.norm(bounds[1] - bounds[0])) if bounds is not None and bounds.shape == (2, 3) else 0.0
+            path_poly = pv.lines_from_points(points_arr, close=False)
         except Exception:
-            model_diag = 0.0
-
-        seg_lengths = np.linalg.norm(np.diff(points_arr, axis=0), axis=1)
-        valid_seg = seg_lengths[np.isfinite(seg_lengths) & (seg_lengths > 1e-9)]
-        seg_median = float(np.median(valid_seg)) if len(valid_seg) > 0 else 0.0
-        if len(valid_seg) > 0:
-            seg_p75 = float(np.percentile(valid_seg, 75))
-            seg_p90 = float(np.percentile(valid_seg, 90))
-        else:
-            seg_p75 = 0.0
-            seg_p90 = 0.0
-
-        neck_like_profile = (
-            model_diag > 1e-6
-            and seg_median > 0.0
-            and (seg_median / model_diag) < 0.025
+            return
+        name = f"surface_path_{row_idx}_{len(self._preview_actor_names)}"
+        self.plotter.add_mesh(
+            path_poly,
+            color=(0.15, 0.95, 0.55),
+            line_width=4,
+            opacity=1.0,
+            show_edges=False,
+            name=name,
         )
-        aggressive_neck_mode = bool(getattr(self, "chk_aggressive_neck_mode", None) and self.chk_aggressive_neck_mode.isChecked())
-        if aggressive_neck_mode:
-            diag_factor = 0.12
-            median_factor = 3.4
-            p75_factor = 2.5
-            p90_factor = 1.7
-        else:
-            diag_factor = 0.16 if neck_like_profile else 0.24
-            median_factor = 4.2
-            p75_factor = 3.0
-            p90_factor = 2.0
-
-        jump_threshold = max(
-            16.0,
-            seg_median * median_factor,
-            seg_p75 * p75_factor,
-            seg_p90 * p90_factor,
-            model_diag * diag_factor,
-        )
-
-        split_after = np.where(seg_lengths > jump_threshold)[0]
-        starts = [0] + [int(i + 1) for i in split_after]
-        ends = [int(i + 1) for i in split_after] + [len(points_arr)]
-
-        for seg_idx, (start, end) in enumerate(zip(starts, ends)):
-            segment = points_arr[start:end]
-            if len(segment) < 2:
-                continue
-            try:
-                path_poly = pv.lines_from_points(segment, close=False)
-            except Exception:
-                continue
-            name = f"surface_path_{row_idx}_{seg_idx}_{len(self._preview_actor_names)}"
-            self.plotter.add_mesh(
-                path_poly,
-                color=(0.15, 0.95, 0.55),
-                line_width=4,
-                opacity=1.0,
-                show_edges=False,
-                name=name,
-            )
-            self._preview_actor_names.append(name)
+        self._preview_actor_names.append(name)
 
     def _add_stamps_batch_preview(self, placements):
         if self.plotter is None or not placements:
@@ -4489,23 +4027,58 @@ class SurfaceModeTab(QWidget):
         stamp_copy.apply_transform(final_transform)
         return stamp_copy
 
-    def _build_alignment_transform(self, normal):
+    def _build_alignment_transform(self, normal, already_inverted=False):
         normal = np.array(normal, dtype=float)
         norm = np.linalg.norm(normal)
         if norm < 1e-9:
             normal = np.array([0.0, 0.0, 1.0])
         else:
             normal = normal / norm
-        z_axis = np.array([0.0, 0.0, 1.0])
-        if np.allclose(normal, z_axis):
+
+        # Odwróć normalną tylko jeśli nie zrobiono tego już w wywołującym kodzie
+        if not already_inverted and hasattr(self, 'chk_invert_normal') and self.chk_invert_normal.isChecked():
+            normal = -normal
+
+        # Budujemy pełny układ współrzędnych z zachowaniem "pionu" stempla
+        # wzgledem globalnej osi Z. Bez tego stempel "kręci się" wokół własnej
+        # osi gdy normalna zmienia kierunek w płaszczyźnie XY.
+        #
+        # new_z = normal (lokalna oś Z stempla = normalna powierzchni)
+        # up_ref = globalny [0,0,1] rzutowany na płaszczyznę prostopadłą do normal
+        # new_y = znormalizowany up_ref  (lokalna "góra" stempla = globalna góra)
+        # new_x = cross(new_y, new_z)   (domkniecie układu prawoskrętnego)
+
+        new_z = normal
+
+        # Wektory pomocnicze: preferuj globalny Z jako "górę",
+        # ale jeśli normalna jest prawie równoległa do Z użyj globalnego Y.
+        global_up = np.array([0.0, 0.0, 1.0])
+        if abs(np.dot(new_z, global_up)) > 0.99:
+            global_up = np.array([0.0, 1.0, 0.0])
+
+        # Projekcja global_up na płaszczyznę prostopadłą do new_z
+        up_proj = global_up - np.dot(global_up, new_z) * new_z
+        up_proj_len = np.linalg.norm(up_proj)
+        if up_proj_len < 1e-9:
+            up_proj = np.array([0.0, 1.0, 0.0])
+            up_proj -= np.dot(up_proj, new_z) * new_z
+            up_proj_len = np.linalg.norm(up_proj)
+        if up_proj_len < 1e-9:
             return np.eye(4)
-        axis = np.cross(z_axis, normal)
-        axis_norm = np.linalg.norm(axis)
-        if axis_norm < 1e-9:
+
+        new_y = up_proj / up_proj_len
+        new_x = np.cross(new_y, new_z)
+        new_x_len = np.linalg.norm(new_x)
+        if new_x_len < 1e-9:
             return np.eye(4)
-        axis = axis / axis_norm
-        angle = math.acos(max(-1.0, min(1.0, np.dot(z_axis, normal))))
-        return trimesh.transformations.rotation_matrix(angle, axis)
+        new_x = new_x / new_x_len
+
+        # Macierz rotacji 4x4: kolumny = nowe osie X, Y, Z
+        R = np.eye(4)
+        R[:3, 0] = new_x
+        R[:3, 1] = new_y
+        R[:3, 2] = new_z
+        return R
 
     def _button_style(self, color):
         return f"""

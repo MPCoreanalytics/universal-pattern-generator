@@ -15,6 +15,9 @@ import sys
 import os
 os.environ["QT_API"] = "pyside6"  # Wymuszenie uzycia PySide6 dla pyvistaqt
 
+from app_logger import get_logger
+_log = get_logger(__name__)
+
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
     QSplitter, QTextEdit, QTabWidget, QLabel
@@ -114,13 +117,18 @@ class MainWindow(QMainWindow):
             pass
 
     def log(self, t):
+        _log.info(t)
         self.log_txt.append(t)
         scrollbar = self.log_txt.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())
 
 
 if __name__ == "__main__":
+    _log.info("Uruchamianie QApplication")
     app = QApplication(sys.argv)
     w = MainWindow()
     w.show()
-    sys.exit(app.exec())
+    _log.info("MainWindow gotowe, wchodzę w pętlę zdarzeń")
+    exit_code = app.exec()
+    _log.info("Aplikacja zakończona (kod: %d)", exit_code)
+    sys.exit(exit_code)

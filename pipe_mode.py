@@ -49,6 +49,9 @@ from shared_core import (
     combine_segments, perforate_pipe_with_stamp,
 )
 
+from app_logger import get_logger
+_log = get_logger(__name__)
+
 # ----------------------------------------------------------------------
 # FUNKCJE SILNIKA (specyficzne dla Pipe Mode)
 # ----------------------------------------------------------------------
@@ -76,7 +79,12 @@ def generate_hole_positions(radius, pipe_len, pitch, rows, count, z_start, angle
 
     z_local_grid = np.broadcast_to(z_local, (rows, count))
     z_grid = z_local_grid + row_offset_z[:, None]
-    angle_offset_grid = (z_local_grid - z_start) / pitch * 2 * math.pi
+    
+    # POPRAWKA: Kąt zależy bezpośrednio od pozycji Z (nawijanie sznurka w osi Z)
+    # zamiast równomiernego podziału indeksowego.
+    pitch_safe = max(float(pitch), 1e-3)
+    angle_offset_grid = (z_grid - z_start) / pitch_safe * 2 * math.pi
+    
     angle_grid = angle_start + row_offset_angle[:, None] + angle_offset_grid
     x_grid = radius * np.cos(angle_grid)
     y_grid = radius * np.sin(angle_grid)
@@ -839,6 +847,7 @@ class PipeModeTab(QWidget):
         return s
 
     def log(self, t):
+        _log.info(t)
         self.log_fn(t)
 
     def _set_busy(self, busy, message=None):
@@ -1732,5 +1741,6 @@ class PipeModeTab(QWidget):
             QMessageBox.critical(self, "Blad", str(e))
 
     def _on_worker_error(self, msg):
+        _log.error("Pipe mode worker error: %s", msg)
         self.log(f"[BLAD] {msg}")
         QMessageBox.critical(self, "Blad", msg)
