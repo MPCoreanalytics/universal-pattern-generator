@@ -13,7 +13,7 @@ Wydzielone z pipe_perforation_app.py w ramach Fazy 2 planu rozbudowy
 """
 import sys
 import os
-os.environ["QT_API"] = "pyside6"  # Wymuszenie uzycia PySide6 dla pyvistaqt
+os.environ.setdefault("QT_API", "pyside6")  # Wymuszenie uzycia PySide6 dla pyvistaqt
 
 from app_logger import get_logger
 _log = get_logger(__name__)
@@ -28,6 +28,7 @@ from pyvistaqt import QtInteractor
 from shared_core import DARK_BG, DARK_BORDER, DARK_LOG_BG, DARK_LOG_TEXT, DARK_TEXT_DIM
 from pipe_mode import PipeModeTab
 from universal_pattern_generator import SurfaceModeTab
+from deform_mode import DeformModeTab
 
 sys.setswitchinterval(0.001)
 
@@ -58,6 +59,9 @@ class MainWindow(QMainWindow):
 
         self.surface_mode_tab = SurfaceModeTab(plotter=self.plotter, log_fn=self.log)
         self.mode_tabs.addTab(self.surface_mode_tab, "2. Any Model Perforation")
+
+        self.deform_mode_tab = DeformModeTab(plotter=self.plotter, log_fn=self.log)
+        self.mode_tabs.addTab(self.deform_mode_tab, "3. Deformacja")
         self.mode_tabs.currentChanged.connect(self._on_mode_tab_changed)
 
         splitter.addWidget(self.mode_tabs)
@@ -100,6 +104,16 @@ class MainWindow(QMainWindow):
                 pass
 
     def _on_mode_tab_changed(self, index):
+        if hasattr(self, "deform_mode_tab") and index != 2:
+            try:
+                self.deform_mode_tab.on_tab_deactivated()
+            except Exception:
+                pass
+
+        try:
+            self.plotter.clear()
+        except Exception:
+            pass
         self._clear_shared_status_overlays()
         if index == 0:
             try:
@@ -111,6 +125,11 @@ class MainWindow(QMainWindow):
                 self.surface_mode_tab._refresh_mesh_preview()
             except Exception:
                 self.surface_mode_tab.update_status()
+        elif index == 2:
+            try:
+                self.deform_mode_tab.on_tab_activated()
+            except Exception:
+                pass
         try:
             self.plotter.render()
         except Exception:

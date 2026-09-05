@@ -222,6 +222,107 @@ def _process_segment_with_copies(seg_mesh, stamp_copies, stamp_indices, union_mo
     return result, applied, errors
 
 
+def _remove_segment_cap_faces(mesh, base_mesh, n_segments, axis, tol=None):
+    """
+    Usuwa wewnetrzne 'dekle' powstale na plaszczyznach ciecia segmentow Boolean.
+
+    Bryla jest dzielona na segmenty przez przeciecie prostopadloscianem
+    (intersection z cutter-boxem), co zamyka kazdy segment plaskim deklem na
+    plaszczyznie ciecia. Po sklejeniu segmentow (concatenate + merge_vertices)
+    dekle zostaja w srodku bryly jako wewnetrzne scianki - nawet gdy oryginalna
+    bryla byla w srodku pusta (np. rura) - bo ich triangulacje sa niezalezne
+    i wierzcholki sie nie scalaja.
+
+    Sciana jest uznawana za wewnetrzny dekiel tylko gdy SPELNIA WSZYSTKIE warunki:
+      1. wszystkie jej wierzcholki leza w waskim pasie +/-tol wokol ktorejs
+         z plaszczyzn ciecia (prostopadle do osi segmentacji),
+      2. jej centroid lezy WEWNATRZ materialu oryginalnej bryly
+         (base_mesh.contains) - czyli jest zakopana w srodku, a nie na
+         powierzchni zewnetrznej,
+      3. jej normalna jest rownolegla do osi segmentacji (dekiel jest
+         prostopadly do osi).
+    Sciany powstale od stempli NIE leza w plaszczyznach ciecia, wiec sa
+    nietkniete. Zwraca (mesh, liczba_usunietych_trojkatow).
+    """
+    if mesh is None or base_mesh is None or n_segments < 2:
+        return mesh, 0
+    try:
+        n_faces = len(mesh.faces)
+    except Exception:
+        return mesh, 0
+    if n_faces < 8:
+        return mesh, 0
+
+    bounds = np.asarray(base_mesh.bounds, dtype=float)
+    axis_min = float(bounds[0, axis])
+    axis_max = float(bounds[1, axis])
+    seg_len = (axis_max - axis_min) / float(n_segments)
+    if seg_len <= 1e-9:
+        return mesh, 0
+    # Plaszczyzny ciecia: wewnetrzne granice segmentow (bez koncow bryly).
+    # Uwaga: _segment_mesh_for_boolean poszerza kazdy cutter o SEGMENT_OVERLAP/2
+    # z obu stron, wiec dekle leza na DWOCH plaszczyznach wokol kazdej granicy:
+    # cut - overlap/2 (segment i+1) i cut + overlap/2 (segment i).
+    half_overlap = float(SEGMENT_OVERLAP) / 2.0
+    cut_positions = []
+    for i in range(1, n_segments):
+        cut = axis_min + i * seg_len
+        cut_positions.append(cut - half_overlap)
+        cut_positions.append(cut + half_overlap)
+
+    if tol is None:
+        tol = max(0.05, seg_len * 1e-3)
+
+    try:
+        verts = np.asarray(mesh.vertices, dtype=float)
+        faces = np.asarray(mesh.faces, dtype=int)
+        face_normals = np.asarray(mesh.face_normals, dtype=float)
+        centroids = np.asarray(mesh.triangles_center, dtype=float)
+    except Exception:
+        return mesh, 0
+
+    # Warunek 1: wszystkie wierzcholki sciany w pasie wokol jakiejs plaszczyzny ciecia
+    v_axis = verts[:, axis]
+    near_cut = np.zeros(len(verts), dtype=bool)
+    for cut in cut_positions:
+        near_cut |= np.abs(v_axis - cut) <= tol
+    face_near = near_cut[faces].all(axis=1)
+    if not np.any(face_near):
+        return mesh, 0
+
+    # Warunek 3: normalna rownolegla do osi segmentacji (|n_axis| ~ 1)
+    n_axis = np.abs(face_normals[:, axis])
+    face_parallel = n_axis > 0.999
+
+    candidates = np.flatnonzero(face_near & face_parallel)
+    if len(candidates) == 0:
+        return mesh, 0
+
+    # Warunek 2: centroid sciany WEWNATRZ oryginalnej bryly (dekiel zakopany
+    # w materiale). Punkty na zewnetrznej powierzchni (contains == False)
+    # sa chronione - to moga byc prawdziwe sciany.
+    try:
+        inside = np.asarray(base_mesh.contains(centroids[candidates]), dtype=bool)
+    except Exception:
+        return mesh, 0
+    to_remove = candidates[inside]
+    if len(to_remove) == 0:
+        return mesh, 0
+
+    keep_mask = np.ones(n_faces, dtype=bool)
+    keep_mask[to_remove] = False
+    removed = int(len(to_remove))
+    try:
+        sub = mesh.submesh([np.flatnonzero(keep_mask)], append=False, repair=False)
+        if isinstance(sub, list):
+            cleaned = sub[0] if len(sub) == 1 else trimesh.util.concatenate(sub)
+        else:
+            cleaned = sub
+    except Exception:
+        cleaned = trimesh.Trimesh(vertices=verts.copy(), faces=faces[keep_mask], process=False)
+    return cleaned, removed
+
+
 def apply_stamps_batched(base_mesh, stamp_copies, union_mode=False, progress_callback=None):
     total = len(stamp_copies)
     applied = 0
@@ -302,6 +403,17 @@ def apply_stamps_batched(base_mesh, stamp_copies, union_mode=False, progress_cal
         result.merge_vertices(merge_tex=True, merge_norm=True)
         trimesh.repair.fix_normals(result)
 
+    # Usun wewnetrzne dekle powstale na plaszczyznach ciecia segmentow.
+    # Bez tego pusta w srodku bryla dostaje wewnetrzne scianki po Boolean.
+    if result is not None and len(result.vertices) > 0 and len(valid_segs) > 1:
+        result, removed_internal = _remove_segment_cap_faces(result, base_mesh, len(valid_segs), axis)
+        if removed_internal:
+            _log.info(f"[Boolean] Usunięto {removed_internal} wewnętrznych trójkątów z płaszczyzn cięcia segmentów.")
+            try:
+                result.remove_unreferenced_vertices()
+            except Exception:
+                pass
+
     if result is not None and len(result.vertices) > 0:
         result = repair_mesh_for_boolean(result)
 
@@ -322,6 +434,7 @@ def resolve_pattern_span(bottom_value, top_value, fallback_height):
 
 
 def smooth_path_points(points, window=5):
+    """Gaussian-kernel smoothing (much smoother than box averaging)."""
     points_arr = np.asarray(points, dtype=float)
     if points_arr.ndim == 1:
         points_arr = points_arr.reshape(1, -1)
@@ -329,12 +442,20 @@ def smooth_path_points(points, window=5):
         return points_arr
     if window <= 1 or len(points_arr) < 3:
         return points_arr
+    
     radius = max(1, window // 2)
+    sigma = float(radius) / 2.0  # Gaussian sigma
     smoothed = np.empty_like(points_arr)
+    
     for idx in range(len(points_arr)):
         lo = max(0, idx - radius)
         hi = min(len(points_arr), idx + radius + 1)
-        smoothed[idx] = points_arr[lo:hi].mean(axis=0)
+        indices = np.arange(lo, hi)
+        # Gaussian weights: exp(-0.5 * ((i - idx) / sigma)^2)
+        weights = np.exp(-0.5 * ((indices - idx) / sigma) ** 2)
+        weights = weights / weights.sum()  # normalize
+        smoothed[idx] = (points_arr[lo:hi] * weights[:, None]).sum(axis=0)
+    
     return smoothed
 
 
@@ -694,74 +815,11 @@ def prepare_mesh_for_surface_work(mesh, auto_align=False, center_on_bbox_center=
 
 
 def align_mesh_to_longest_extent(mesh):
+    """Wyrównaj mesh do najdłuższej osi. Używa align_mesh z core/deform dla spójności."""
     if mesh is None:
         return None
-    aligned = mesh.copy()
-    try:
-        to_origin, obb_extents = trimesh.bounds.oriented_bounds(aligned)
-    except Exception:
-        to_origin, obb_extents = None, None
-    if (
-        to_origin is not None
-        and obb_extents is not None
-        and len(obb_extents) == 3
-        and np.isfinite(obb_extents).all()
-        and np.isfinite(to_origin).all()
-    ):
-        aligned.apply_transform(to_origin)
-        extents = np.asarray(obb_extents, dtype=float)
-    else:
-        extents = np.asarray(aligned.bounds[1] - aligned.bounds[0], dtype=float)
-    if len(extents) != 3 or not np.isfinite(extents).all():
-        return aligned
-    axis_order = np.argsort(extents)[::-1]
-    longest_axis = int(axis_order[0])
-    second_axis = int(axis_order[1])
-    third_axis = int(axis_order[2])
-    old_basis = [np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0])]
-    new_basis = [old_basis[second_axis], old_basis[third_axis], old_basis[longest_axis]]
-    rotation_matrix = np.column_stack(new_basis).T
-    rotation_matrix = np.asarray(rotation_matrix, dtype=float)
-    if np.linalg.det(rotation_matrix) < 0.0:
-        new_basis[1] = -new_basis[1]
-        rotation_matrix = np.column_stack(new_basis).T
-    transform = np.eye(4)
-    transform[:3, :3] = rotation_matrix
-    aligned.apply_transform(transform)
-    try:
-        vertices = np.asarray(aligned.vertices, dtype=float)
-        if vertices.ndim == 2 and vertices.shape[1] == 3 and len(vertices) >= 20:
-            z_vals = vertices[:, 2]
-            z_min = float(np.min(z_vals))
-            z_max = float(np.max(z_vals))
-            z_span = z_max - z_min
-            if np.isfinite(z_span) and z_span > 1e-6:
-                band = max(z_span * 0.2, 1e-6)
-                bottom_mask = z_vals <= (z_min + band)
-                top_mask = z_vals >= (z_max - band)
-                if np.count_nonzero(bottom_mask) >= 8 and np.count_nonzero(top_mask) >= 8:
-                    bottom_pts = vertices[bottom_mask][:, :2]
-                    top_pts = vertices[top_mask][:, :2]
-                    bottom_ctr = np.median(bottom_pts, axis=0)
-                    top_ctr = np.median(top_pts, axis=0)
-                    bottom_r = np.linalg.norm(bottom_pts - bottom_ctr, axis=1)
-                    top_r = np.linalg.norm(top_pts - top_ctr, axis=1)
-                    bottom_width = float(np.percentile(bottom_r, 70)) if len(bottom_r) else 0.0
-                    top_width = float(np.percentile(top_r, 70)) if len(top_r) else 0.0
-                    if np.isfinite(bottom_width) and np.isfinite(top_width) and bottom_width < top_width:
-                        flip = np.eye(4)
-                        flip[:3, :3] = np.array(
-                            [
-                                [1.0, 0.0, 0.0],
-                                [0.0, -1.0, 0.0],
-                                [0.0, 0.0, -1.0],
-                            ],
-                            dtype=float,
-                        )
-                        aligned.apply_transform(flip)
-    except Exception:
-        pass
-    return aligned
+    from core.deform import align_mesh as align_mesh_deform
+    return align_mesh_deform(mesh)
 
 
 class SurfaceModeTab(QWidget):
@@ -803,6 +861,7 @@ class SurfaceModeTab(QWidget):
         self._selected_path_row_ids = []
         self.stamp_position_confirmed = False
         self._working_stamp_anchor_place = "top"
+        self._working_stamp_ref_anchor = None
         self.project_path = None
         self.mesh_path = None
         self.stamp_path = None
@@ -1626,6 +1685,7 @@ class SurfaceModeTab(QWidget):
                 "normal_offset": self.spin_normal_offset.value(),
                 "path_row_index": self.combo_path_row.currentIndex(),
                 "anchor_place": self._working_stamp_anchor_place,
+                "ref_anchor": self._serialize_stamp_ref_anchor(),
                 "position_confirmed": self.stamp_position_confirmed,
                 "preview_x": self.spin_stamp_x.value(),
                 "preview_y": self.spin_stamp_y.value(),
@@ -1659,6 +1719,7 @@ class SurfaceModeTab(QWidget):
         if self.combo_path_row.count() > 0:
             self.combo_path_row.setCurrentIndex(max(0, min(self.combo_path_row.count() - 1, int(stamp_data.get("path_row_index", 0)))))
         self._working_stamp_anchor_place = stamp_data.get("anchor_place", "top")
+        self._restore_stamp_ref_anchor(stamp_data.get("ref_anchor"))
         self.spin_stamp_x.setValue(float(stamp_data.get("preview_x", 0.0)))
         self.spin_stamp_y.setValue(float(stamp_data.get("preview_y", 0.0)))
         self.spin_stamp_z.setValue(float(stamp_data.get("preview_z", 0.0)))
@@ -1780,6 +1841,9 @@ class SurfaceModeTab(QWidget):
         self._selected_placement_primary_index = None
         self.stamp_position_confirmed = bool(data.get("stamp_position_confirmed", self.stamp_position_confirmed))
         self._working_stamp_anchor_place = data.get("stamp_anchor_place", self._working_stamp_anchor_place)
+        # Ref anchor przywracamy ponownie tutaj, bo _on_done wczytania bryly
+        # czysci go przed wywolaniem _try_restore_pending_project_state.
+        self._restore_stamp_ref_anchor(data.get("stamp_ref_anchor"))
 
         if restored_placements:
             self.preview_points = np.array([item[0] for item in restored_placements], dtype=float)
@@ -1840,6 +1904,7 @@ class SurfaceModeTab(QWidget):
             "path_row_index": self.combo_path_row.currentIndex(),
             "stamp_position_confirmed": self.stamp_position_confirmed,
             "stamp_anchor_place": self._working_stamp_anchor_place,
+            "stamp_ref_anchor": self._serialize_stamp_ref_anchor(),
             "stamp_preview_x": self.spin_stamp_x.value(),
             "stamp_preview_y": self.spin_stamp_y.value(),
             "stamp_preview_z": self.spin_stamp_z.value(),
@@ -1885,6 +1950,7 @@ class SurfaceModeTab(QWidget):
         self.spin_stamp_rz.setValue(float(data.get("stamp_preview_rz", 0.0)))
         self.stamp_position_confirmed = bool(data.get("stamp_position_confirmed", False))
         self._working_stamp_anchor_place = data.get("stamp_anchor_place", "top")
+        self._restore_stamp_ref_anchor(data.get("stamp_ref_anchor"))
 
         self.result_mesh = None
         self._last_path_rows = []
@@ -1961,6 +2027,7 @@ class SurfaceModeTab(QWidget):
         self._selected_path_row_ids = []
         self.stamp_position_confirmed = False
         self._working_stamp_anchor_place = "top"
+        self._working_stamp_ref_anchor = None
         self.spin_stamp_x.setValue(0.0)
         self.spin_stamp_y.setValue(0.0)
         self.spin_stamp_z.setValue(0.0)
@@ -2033,6 +2100,7 @@ class SurfaceModeTab(QWidget):
             self._last_placements = []
             self._last_placement_meta = []
             self.stamp_position_confirmed = False
+            self._working_stamp_ref_anchor = None
             self.combo_axis.setCurrentText("Z")
             self._update_pattern_height_default()
             self._refresh_mesh_preview(reset_camera=True)
@@ -2565,6 +2633,7 @@ class SurfaceModeTab(QWidget):
             self._selected_path_row_ids = [int(row_id) for row_id in sorted(set(np.asarray(row_ids, dtype=int).tolist()))]
             self._populate_path_row_selector(self._selected_path_row_ids)
             self.stamp_position_confirmed = False
+            self._working_stamp_ref_anchor = None
             self._cancel_working_stamp_widget()
             self.preview_points = np.array(projected_points, dtype=float)
             self.preview_normals = np.zeros((0, 3), dtype=float)
@@ -3377,6 +3446,7 @@ class SurfaceModeTab(QWidget):
             self._last_placements = []
             self._last_placement_meta = []
             self.stamp_position_confirmed = False
+            self._working_stamp_ref_anchor = None
             self.lbl_mesh_path.setText(path)
             self.combo_axis.setCurrentText("Z")
             self._update_pattern_height_default()
@@ -3429,6 +3499,7 @@ class SurfaceModeTab(QWidget):
             self._last_placements = []
             self._last_placement_meta = []
             self.stamp_position_confirmed = False
+            self._working_stamp_ref_anchor = None
             pose_is_default = all(
                 abs(value) < 1e-9 for value in (
                     self.spin_stamp_x.value(), self.spin_stamp_y.value(), self.spin_stamp_z.value(),
@@ -3471,6 +3542,7 @@ class SurfaceModeTab(QWidget):
                 point + np.asarray(normal, dtype=float) * self.spin_normal_offset.value(),
                 normal,
             )
+            self._working_stamp_ref_anchor = np.asarray(anchor_transform, dtype=float).copy()
             x, y, z, rx, ry, rz = self._decompose_transform(anchor_transform)
             self._set_working_stamp_pose_fields(x, y, z, rx, ry, rz)
             self.stamp_position_confirmed = False
@@ -3769,6 +3841,16 @@ class SurfaceModeTab(QWidget):
                 self._set_working_stamp_pose_fields(x, y, z, rx, ry, rz)
         self._cancel_working_stamp_widget()
         self.stamp_position_confirmed = True
+        # Zapamietaj anchor odniesienia liczony z biezacej pozy stempla:
+        # punkt na powierzchni POD stemplem + lokalna normalna. Dzieki temu
+        # delta pozy jest lokalna i poprawnie replikuje sie wzdluz szyku.
+        manual_transform = self._build_transform_from_params(
+            self.spin_stamp_x.value(), self.spin_stamp_y.value(), self.spin_stamp_z.value(),
+            self.spin_stamp_rx.value(), self.spin_stamp_ry.value(), self.spin_stamp_rz.value(),
+        )
+        derived_anchor = self._derive_stamp_ref_anchor(manual_transform)
+        if derived_anchor is not None:
+            self._working_stamp_ref_anchor = np.asarray(derived_anchor, dtype=float).copy()
         self._refresh_mesh_preview()
         self.log(f"[Tab 2] Pozycja bazowa stempla zapisana (x={self.spin_stamp_x.value():.1f}, y={self.spin_stamp_y.value():.1f}, z={self.spin_stamp_z.value():.1f}).")
         self.open_section(self.sec_actions)
@@ -3794,6 +3876,19 @@ class SurfaceModeTab(QWidget):
         if len(projected) == 0:
             return None, None
         return np.asarray(projected[0], dtype=float), np.asarray(normals[0], dtype=float)
+
+    def _serialize_stamp_ref_anchor(self):
+        ref_anchor = getattr(self, "_working_stamp_ref_anchor", None)
+        if ref_anchor is None:
+            return None
+        return np.asarray(ref_anchor, dtype=float).tolist()
+
+    def _restore_stamp_ref_anchor(self, raw):
+        try:
+            arr = np.asarray(raw, dtype=float)
+        except (TypeError, ValueError):
+            arr = None
+        self._working_stamp_ref_anchor = arr if (arr is not None and arr.shape == (4, 4)) else None
 
     def _build_anchor_transform(self, point, normal):
         transform = np.eye(4)
@@ -3862,6 +3957,7 @@ class SurfaceModeTab(QWidget):
             return
         self._working_stamp_anchor_place = place
         anchor_transform = self._build_anchor_transform(point + np.asarray(normal, dtype=float) * self.spin_normal_offset.value(), normal)
+        self._working_stamp_ref_anchor = np.asarray(anchor_transform, dtype=float).copy()
         x, y, z, rx, ry, rz = self._decompose_transform(anchor_transform)
         self._set_working_stamp_pose_fields(x, y, z, rx, ry, rz)
         self.stamp_position_confirmed = False
@@ -3981,8 +4077,36 @@ class SurfaceModeTab(QWidget):
         )
         self._preview_actor_names.append(name)
 
+    def _derive_stamp_ref_anchor(self, manual_transform):
+        """
+        Anchor odniesienia wyznaczony z biezacej pozy stempla: pozycja stempla
+        zrzutowana na powierzchnie bryly + lokalna normalna w tym punkcie.
+        Dzieki temu delta pozy manualnej opisuje wylacznie lokalny offset
+        wzgledem powierzchni (wysokosc wzdluz normalnej + skret), a nie
+        odleglosc od punktu startowego sciezki - stemple replikowane wzdluz
+        linii szyku pozostaja na powierzchni, prostopadle do niej.
+        """
+        if manual_transform is None:
+            return None
+        mesh_ref = self._get_projection_mesh()
+        if mesh_ref is None:
+            return None
+        point = np.asarray(manual_transform, dtype=float)[:3, 3].reshape(1, 3)
+        try:
+            projected, normals = self._project_points_to_surface(point, mesh_override=mesh_ref)
+        except Exception:
+            return None
+        if len(projected) == 0:
+            return None
+        ref_point = np.asarray(projected[0], dtype=float)
+        ref_normal = np.asarray(normals[0], dtype=float)
+        return self._build_anchor_transform(
+            ref_point + ref_normal * self.spin_normal_offset.value(),
+            ref_normal,
+        )
+
     def _compute_manual_pose_delta(self):
-        if not (self.stamp_position_confirmed and self._last_path_rows and self.combo_path_row.count() > 0):
+        if not self.stamp_position_confirmed:
             return None
         manual_transform = self._build_transform_from_params(
             self.spin_stamp_x.value(),
@@ -3992,12 +4116,18 @@ class SurfaceModeTab(QWidget):
             self.spin_stamp_ry.value(),
             self.spin_stamp_rz.value(),
         )
-        ref_point, ref_normal = self._get_selected_path_endpoint(self._working_stamp_anchor_place)
-        if ref_point is None or ref_normal is None:
+        # Anchor odniesienia = punkt na powierzchni POD biezaca pozycja stempla
+        # (nie punkt startowy sciezki). Delta opisuje wtedy wylacznie lokalna
+        # korekte wzgledem powierzchni i poprawnie replikuje sie na kazdy
+        # punkt szyku: stempel prostopadly do powierzchni + manualna pozycja.
+        ref_anchor = self._derive_stamp_ref_anchor(manual_transform)
+        if ref_anchor is None:
+            # Fallback: anchor zapamietany przy umieszczeniu stempla / z JSON.
+            ref_anchor = getattr(self, "_working_stamp_ref_anchor", None)
+        if ref_anchor is None:
             return None
-        ref_anchor = self._build_anchor_transform(ref_point + np.asarray(ref_normal, dtype=float) * self.spin_normal_offset.value(), ref_normal)
         try:
-            return np.linalg.inv(ref_anchor) @ manual_transform
+            return np.linalg.inv(np.asarray(ref_anchor, dtype=float)) @ manual_transform
         except Exception:
             return None
 

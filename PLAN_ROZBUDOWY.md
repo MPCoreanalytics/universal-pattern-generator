@@ -27,6 +27,8 @@ Repozytorium: https://github.com/MPCoreanalytics/universal-pattern-generator
 | 15 | Usunięcie martwego kodu: 3 zduplikowane implementacje `_generate_parametric_spiral_rows` | ✅ |
 | 16 | System logowania: `app_logger.py`, RotatingFileHandler, podłączony do wszystkich modułów | ✅ |
 | 17 | Folder `examples/` z przykładowymi modelami (LAMPA.stl, Stempel.stl, JSON ustawień) | ✅ |
+| 18 | Tab 3 – Deformacja brył (`deform_mode.py` + panel UI) | ✅ |
+| 19 | Naprawa replikacji stempla na powierzchni: anchor odniesienia liczony z rzutu pozycji stempla na powierzchnię (`_derive_stamp_ref_anchor`) zamiast z punktu startowego ścieżki — stemple zostają na powierzchni niezależnie od ręcznego przesunięcia stempla | ✅ |
 
 ---
 
@@ -66,6 +68,16 @@ app_logger.py
 ### Zasada: Boolean mesh-agnostyczny
 
 `shared_core.perforate_pipe_with_stamp` nie wie nic o rurze ani bryle. Przyjmuje dowolny `trimesh.Trimesh` jako bryłę bazową i listę macierzy transformacji. Tab 1 i Tab 2 korzystają z tej samej funkcji.
+
+### Replikacja stempla wzdłuż szyku (Tab 2)
+
+Model: **wybijanie liter na dzbanku** — każdy stempel prostopadle do lokalnej powierzchni + manualna korekta użytkownika.
+
+1. `confirm_working_stamp_position` zapisuje pozę manualną i wyznacza `_derive_stamp_ref_anchor`: rzut środka stempla na powierzchnię + normalna trafionego trójkąta → referencyjny układ współrzędnych (zapisywany też w JSON projektu jako `stamp_ref_anchor`).
+2. `_compute_manual_pose_delta` liczy `delta = inv(ref_anchor) @ manual_pose` — czysto lokalna korekta (wgłębienie + skręt).
+3. `_build_stamp_copy` dla każdego punktu szyku buduje `target_anchor` (punkt + lokalna normalna, globalny pion zachowany) i aplikuje `target_anchor @ delta`.
+
+Wcześniejszy błąd: delta była liczona względem anchoru z punktu startowego ścieżki (`place_working_stamp`), więc po przesunięciu stempla w inne miejsce bryły delta zawierała duże przesunięcie, które przy replikacji obracało stemple poza powierzchnię / do środka bryły.
 
 ---
 

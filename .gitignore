@@ -11,6 +11,14 @@ error.log
 # Domyslny projekt zapisywany przez aplikacje (dane uzytkownika, nie kod)
 projekt_perforacji.json
 
+# Lokalne pliki robocze uzytkownika (nie kod)
+*.exe
+.start_cache.txt
+.kiro/
+*__result.stl
+Projekt andrzeja*.json
+Pozycja stempla*.json
+
 # --- Python ---
 __pycache__/
 *.py[cod]
